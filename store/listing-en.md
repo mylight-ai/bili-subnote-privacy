@@ -1,6 +1,6 @@
 # Store Listing (English)
 
-> Draft for the optional English listing. Replace `<...>` placeholders before publishing.
+> Draft for the optional English listing. Contact email, GitHub profile and privacy URL are already filled in.
 
 ## Name
 

@@ -1,6 +1,6 @@
 # 上架提交清单（Edge Add-ons 优先，Chrome Web Store 可选）
 
-> 目标：把当前 v1.6.0 提交到 Microsoft Edge Add-ons。所有带 `<...>` 的字段需要你提供真实信息。
+> 目标：把当前 v1.6.0 提交到 Microsoft Edge Add-ons。联系邮箱与 GitHub 主页已填写；privacy 静态页已备好，只需创建仓库并开启 Pages。
 
 ## 阶段 0：发布前你需要提供的两样东西
 
