@@ -34,9 +34,9 @@ Read and export Bilibili subtitles in a side panel, transcribe videos without ca
 
 ### Privacy
 
-Settings, API keys, screenshots, subtitle and note caches stay in your browser's local extension storage. There is no developer-operated server and no telemetry. See the privacy policy: `<PRIVACY_URL>`
+Settings, API keys, screenshots, subtitle and note caches stay in your browser's local extension storage. There is no developer-operated server and no telemetry. See the privacy policy: `https://mylight-ai.github.io/bili-subnote-privacy/`
 
 ## Support
 
-- Email: `<CONTACT_EMAIL>`
-- Homepage / issues: `<HOMEPAGE_OR_ISSUES_URL>`
+- Email: `https://github.com/mylight-ai`
+- Homepage / issues: `https://github.com/mylight-ai`

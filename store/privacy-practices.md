@@ -31,7 +31,7 @@
 
 ## 6. 隐私政策 URL
 
-`<PRIVACY_URL>`（发布前把 `PRIVACY.md` 托管到 GitHub Pages 等公开地址；必须是可公开访问的 https 链接，不能是 Google Docs / 需要登录的页面 / 可下载文件）。
+`https://mylight-ai.github.io/bili-subnote-privacy/`（发布前把 `PRIVACY.md` 托管到 GitHub Pages 等公开地址；必须是可公开访问的 https 链接，不能是 Google Docs / 需要登录的页面 / 可下载文件）。
 
 ## 7. 提交前自检
 

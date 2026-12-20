@@ -57,5 +57,5 @@
 
 如对本政策或扩展的数据处理有疑问，请通过扩展发布页提供的联系方式联系开发者：
 
-- 联系邮箱：`<发布前填写>`
-- 项目主页 / 问题反馈：`<发布前填写，例如 GitHub Issues 地址>`
+- 联系邮箱：https://github.com/mylight-ai
+- 项目主页 / 问题反馈：https://github.com/mylight-ai

@@ -7,18 +7,16 @@
 1. **联系邮箱**：填到 `PRIVACY.md` 第 60 行（以及商店「支持邮箱」）。建议用一个长期可用、能收审核邮件的邮箱。
 2. **公开主页 / 问题反馈地址**：填到 `PRIVACY.md` 第 61 行。可以是 GitHub 仓库地址，或一个简单的个人页面；没有的话用 GitHub Issues 地址最简单。
 
-## 阶段 1：把隐私政策放到公开地址（约 10 分钟）
+## 阶段 1：把隐私政策放到公开地址（约 5 分钟）
 
-以 GitHub Pages 为例：
+已经准备好可直接上传的静态页：`privacy-site/index.html`（样式化隐私政策，含联系邮箱与主页），目标地址为 `https://mylight-ai.github.io/bili-subnote-privacy/`，并已写入 `store/` 文案。
 
-1. 在 GitHub 新建一个公开仓库（例如 `bili-subnote-privacy`），把根目录的 `PRIVACY.md` 上传到仓库；建议同时把 `store/` 之外的 `PRIVACY.md` 改名为 `index.md` 或保留 `PRIVACY.md` 均可。
-2. 仓库 `Settings → Pages`：Source 选 `Deploy from a branch`，分支 `main`，目录 `/ (root)`，保存。
-3. 等 1–2 分钟后，在无痕窗口打开 `https://<你的用户名>.github.io/<仓库名>/PRIVACY` （或 `.html`），确认能看到正文。
-4. 把最终 URL 填入：
-   - 商店后台「隐私政策 URL」
-   - `store/listing-zh.md` / `listing-en.md` / `privacy-practices.md` 中的 `<PRIVACY_URL>`
-   - `PRIVACY.md` 中无需再写 URL（只要联系邮箱和主页真实即可）
-5. 若不用 GitHub Pages，任何可公开访问的 https 页面都行（例如自己的静态站点 / Cloudflare Pages / Gitee Pages）。
+1. 用 GitHub 账号 **mylight-ai** 登录，打开 `https://github.com/new`，新建**公开**仓库，仓库名填 `bili-subnote-privacy`；不要勾选 README / Add .gitignore / license，点 `Create repository`。
+2. 在空仓库页面点 `uploading an existing file`，把 `privacy-site/index.html` 拖进去，在下方填提交说明（如 `add privacy policy`），点 `Commit changes`。
+3. 打开仓库的 `Settings → Pages`：`Build and deployment` 的 Source 选 `Deploy from a branch`，Branch 选 `main`，目录 `/ (root)`，点 `Save`。
+4. 等 1–2 分钟，在无痕窗口打开 `https://mylight-ai.github.io/bili-subnote-privacy/`；能正常看到隐私政策即可。
+5. 商店后台的「隐私政策 URL」直接填 `https://mylight-ai.github.io/bili-subnote-privacy/`（如果 GitHub 账号尚未开启 Pages 或仓库名不同，请把实际链接替换到 `store/listing-zh.md`、`listing-en.md`、`privacy-practices.md`）。
+6. 可选：把 `PRIVACY.md` 也上传到同一仓库根目录，方便别人查看 Markdown 源文件；不要上传 API Key、截图或其它个人文件。
 
 ## 阶段 2：准备商店物料
 
@@ -52,8 +50,8 @@
 
 ## 提交前最后自检
 
-- [ ] `PRIVACY.md` 的 `<发布前填写>` 占位符已全部替换
-- [ ] `store/listing-zh.md`、`listing-en.md`、`privacy-practices.md` 中 `<...>` 占位符已替换（或不提交这些草稿到公开仓库）
+- [x] `PRIVACY.md` 联系邮箱与主页已填（https://github.com/mylight-ai / https://github.com/mylight-ai）
+- [ ] GitHub 公开仓库 `bili-subnote-privacy` 已创建、上传 `privacy-site/index.html` 并开启 Pages；无痕窗口确认 https://mylight-ai.github.io/bili-subnote-privacy/ 可访问
 - [ ] zip 解压后加载到 Edge 能正常出现面板（版本号 1.6.0）
 - [ ] 商店文案没有"下载视频/破解/去广告"等表述；明确与 B 站官方无关
 - [ ] 已在真实 Edge 完成一轮验收（字幕、截图、转写、生成笔记、授权流程）

@@ -44,7 +44,7 @@ B站字幕笔记（Bili SubNote）
 
 ### 隐私
 
-所有设置、API Key、截图、字幕与笔记缓存只保存在本机浏览器扩展存储中；扩展没有自有服务器，不收集遥测。完整说明见隐私政策：`<PRIVACY_URL>`
+所有设置、API Key、截图、字幕与笔记缓存只保存在本机浏览器扩展存储中；扩展没有自有服务器，不收集遥测。完整说明见隐私政策：`https://mylight-ai.github.io/bili-subnote-privacy/`
 
 ## 分类
 
@@ -61,9 +61,9 @@ B站, 哔哩哔哩, Bilibili, 字幕, 字幕列表, 字幕导出, SRT, AI 笔记
 
 ## 支持与联系
 
-- 支持邮箱：`<CONTACT_EMAIL>`
-- 问题反馈 / 主页：`<HOMEPAGE_OR_ISSUES_URL>`
-- 隐私政策：`<PRIVACY_URL>`
+- 支持邮箱：`https://github.com/mylight-ai`
+- 问题反馈 / 主页：`https://github.com/mylight-ai`
+- 隐私政策：`https://mylight-ai.github.io/bili-subnote-privacy/`
 
 ## 版本更新日志
 
