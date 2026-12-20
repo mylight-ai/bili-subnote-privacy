@@ -3,6 +3,7 @@
 _subnote_test/
 node_modules/
 
-# 打包产物与手动备份（不纳入版本库，避免二进制文件撑大仓库）
+# 打包产物与手动备份（保留根目录分发用 zip，其余 zip 不纳入版本库）
 backups/
 *.zip
+!bili-subnote-extension.zip
