@@ -1,0 +1,2726 @@
+// B站字幕笔记 · content script（Edge / Chrome Manifest V3 扩展）
+// 功能：右侧字幕列表（点击跳转 / 高亮跟随 / 搜索）、5 种格式导出、
+//      截当前帧并加备注、接入 OpenAI 兼容大模型生成带截图的时间轴笔记、导出图文 HTML / Markdown。
+// 网络：api.bilibili.com 在页面上下文 fetch（带登录 Cookie）；其余走 background.js 代理。
+
+(function () {
+  'use strict';
+
+  if (window.__BILI_SUBNOTE__) return;
+  window.__BILI_SUBNOTE__ = true;
+
+  /* ============================================================
+   * 常量
+   * ============================================================ */
+  const CFG_KEY = 'bili_subnote_ai_cfg_v1';
+  const PANEL_KEY = 'bili_subnote_panel_open_v1';
+
+  const MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+  ];
+
+  const DEFAULT_CFG = {
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKey: '',
+    model: 'deepseek-chat',
+    style: 'outline',
+    customPrompt: '',
+    useShots: true,
+    noUploadShots: false,
+    visionBaseUrl: '',
+    visionApiKey: '',
+    visionModel: '',
+    asrType: 'whisper',
+    asrBaseUrl: '',
+    asrApiKey: '',
+    asrModel: '',
+    asrLang: 'zh',
+  };
+
+  const BASE_RULE = [
+    '你是视频笔记助手。下面是一段哔哩哔哩视频的字幕文本，每行以 [mm:ss] 开头表示该句的开始时间（mm 为分钟，可超过 59；长视频可能出现 h:mm:ss）。',
+    '请严格基于所给内容整理，不要编造字幕中没有出现的事实、数字或结论。',
+    '所有时间点必须直接取自给定文本中出现的时间戳，不要自己计算或猜测时间。',
+    '使用简体中文，输出 Markdown，不要输出任何开场白或结束语。',
+  ].join('');
+
+  const STYLE_INSTRUCTIONS = {
+    outline: [
+      '请输出一份 Markdown 学习笔记，包含以下部分：',
+      '',
+      '## 视频概览',
+      '用 2-3 句话说明视频主题与核心内容。',
+      '',
+      '## 内容大纲',
+      '按内容逻辑划分为 3-8 个章节。每个章节标题写成三级标题并在前面加时间戳，格式：### [mm:ss] 章节标题；',
+      '每章下面用 2-5 条无序列表展开要点，关键结论或数字用 **加粗**。',
+      '',
+      '## 核心要点',
+      '3-5 条全片最重要的结论。',
+      '',
+      '## 关键术语（可选）',
+      '如果视频里有重要概念或术语，用一个两列的 Markdown 表格列出：术语 | 解释。没有就省略这一节。',
+    ].join('\n'),
+    timeline: [
+      '请按时间顺序输出「时间轴速览」，必须覆盖视频开头到结尾，不要遗漏后半段。',
+      '输出一个 Markdown 表格，三列：',
+      '',
+      '| 时间 | 这一分钟讲了什么 | 关键信息 |',
+      '|---|---|---|',
+      '| [mm:ss] | 概括这一分钟内讲解或演示的内容（1-2 句） | 关键句或要点 |',
+      '',
+      '要求：默认约每分钟一行；若连续几分钟在讲同一件事，可以合并成一行，但必须覆盖全片；',
+      '时间一律使用给定文本中出现的时间戳。表格之后增加一节：',
+      '',
+      '## 总结',
+      '列 3-5 条核心要点。',
+    ].join('\n'),
+    brief: [
+      '请输出精简笔记：',
+      '',
+      '## 一句话总结',
+      '一句话说清整个视频讲了什么。',
+      '',
+      '## 核心要点',
+      '5-10 条无序列表，每条以 [mm:ss] 开头标出该要点出现的时间，关键词加粗。',
+      '',
+      '## 适合谁看',
+      '1-2 句说明这个视频适合什么需求的人观看。',
+    ].join('\n'),
+    custom: '',
+  };
+
+  /* ============================================================
+   * 小工具
+   * ============================================================ */
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function fmtClock(sec) {
+    sec = Math.max(0, Number(sec) || 0);
+    const total = Math.floor(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h > 0 ? h + ':' + pad2(m) + ':' + pad2(s) : pad2(m) + ':' + pad2(s);
+  }
+
+  function srtTime(sec) {
+    let ms = Math.round(Math.max(0, Number(sec) || 0) * 1000);
+    const h = Math.floor(ms / 3600000); ms %= 3600000;
+    const m = Math.floor(ms / 60000); ms %= 60000;
+    const s = Math.floor(ms / 1000); ms %= 1000;
+    return pad2(h) + ':' + pad2(m) + ':' + pad2(s) + ',' + String(ms).padStart(3, '0');
+  }
+
+  function vttTime(sec) {
+    return srtTime(sec).replace(',', '.');
+  }
+
+  function parseTime(str) {
+    const p = String(str).split(':').map(Number);
+    if (p.length === 3) return (p[0] || 0) * 3600 + (p[1] || 0) * 60 + (p[2] || 0);
+    if (p.length === 2) return (p[0] || 0) * 60 + (p[1] || 0);
+    return p[0] || 0;
+  }
+
+  function safeName(s) {
+    const t = String(s || '').replace(/[\\/:*?"<>|\r\n]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 60);
+    return t || 'bilibili';
+  }
+
+  function md5(input) {
+    const bytes = new TextEncoder().encode(input);
+    const len = bytes.length;
+    const bitLen = len * 8;
+    const buf = new Uint8Array((((len + 8) >> 6) + 1) * 64);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(buf.length - 8, bitLen >>> 0, true);
+    dv.setUint32(buf.length - 4, Math.floor(bitLen / 0x100000000), true);
+
+    let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    const S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    const K = new Uint32Array(64);
+    for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+
+    for (let off = 0; off < buf.length; off += 64) {
+      const M = new Uint32Array(16);
+      for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
+      let A = a0, B = b0, C = c0, D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        const sh = S[(i >> 4) * 4 + (i % 4)];
+        B = (B + ((F << sh) | (F >>> (32 - sh)))) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    const out = new Uint8Array(16);
+    const odv = new DataView(out.buffer);
+    odv.setUint32(0, a0, true); odv.setUint32(4, b0, true);
+    odv.setUint32(8, c0, true); odv.setUint32(12, d0, true);
+    return Array.from(out).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+  }
+
+  /* ============================================================
+   * 存储（chrome.storage.local）与网络请求
+   * ============================================================ */
+  function storageGet(keys) {
+    return new Promise(function (resolve) {
+      try {
+        chrome.storage.local.get(keys, function (res) { resolve(res || {}); });
+      } catch (e) { resolve({}); }
+    });
+  }
+
+  function storageSet(obj) {
+    return new Promise(function (resolve) {
+      try {
+        chrome.storage.local.set(obj, function () {
+          const err = chrome.runtime && chrome.runtime.lastError;
+          resolve(!err);
+        });
+      } catch (e) { resolve(false); }
+    });
+  }
+
+  function isBiliApiUrl(url) {
+    return /^https?:\/\/api\.bilibili\.com\//i.test(String(url || ''));
+  }
+
+  function bgFetch(opts) {
+    return new Promise(function (resolve, reject) {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'bgFetch',
+          url: opts.url,
+          method: opts.method || 'GET',
+          headers: opts.headers || {},
+          data: opts.data,
+          timeout: opts.timeout || 30000,
+          credentials: false,
+        }, function (resp) {
+          const err = chrome.runtime && chrome.runtime.lastError;
+          if (err) { reject(new Error(err.message || '扩展后台通信失败')); return; }
+          if (!resp) { reject(new Error('扩展后台没有响应')); return; }
+          if (!resp.ok) { reject(new Error(resp.error || '网络请求失败')); return; }
+          resolve({ status: resp.status, text: resp.text || '' });
+        });
+      } catch (e) {
+        reject(new Error('扩展上下文已失效，请刷新页面后重试'));
+      }
+    });
+  }
+
+  // api.bilibili.com：在页面上下文直接 fetch（带页面登录 Cookie，走 B 站自己的 CORS）
+  // 其它地址（*.hdslb.com 字幕 JSON、用户配置的 AI 接口）：交给 background service worker 代理，绕过 CORS
+  function httpRequest(opts) {
+    const method = String(opts.method || 'GET').toUpperCase();
+    if (isBiliApiUrl(opts.url)) {
+      const headers = Object.assign({}, opts.headers || {});
+      delete headers.Referer;
+      delete headers.referer;
+      return fetch(opts.url, {
+        method: method,
+        headers: headers,
+        body: method === 'GET' || method === 'HEAD' ? undefined : opts.data,
+        credentials: 'include',
+        mode: 'cors',
+      }).then(function (r) {
+        return r.text().then(function (t) { return { status: r.status, text: t }; });
+      }).catch(function (e) {
+        throw new Error((e && e.message) || '网络请求失败');
+      });
+    }
+    return bgFetch(opts);
+  }
+
+  async function requestJson(url, opts) {
+    opts = opts || {};
+    const headers = Object.assign({ Referer: 'https://www.bilibili.com/' }, opts.headers || {});
+    const r = await httpRequest({ url: url, headers: headers, credentials: opts.credentials, timeout: opts.timeout || 15000 });
+    let j;
+    try { j = JSON.parse(r.text); } catch (e) { throw new Error('接口返回异常（HTTP ' + r.status + '）'); }
+    return j;
+  }
+
+  /* ============================================================
+   * B 站接口：WBI 签名 + 字幕轨
+   * ============================================================ */
+  async function getWbiKeys() {
+    const j = await requestJson('https://api.bilibili.com/x/web-interface/nav', { credentials: true });
+    const data = (j && j.data) || {};
+    const imgUrl = (data.wbi_img && data.wbi_img.img_url) || '';
+    const subUrl = (data.wbi_img && data.wbi_img.sub_url) || '';
+    return {
+      imgKey: imgUrl.slice(imgUrl.lastIndexOf('/') + 1).split('.')[0],
+      subKey: subUrl.slice(subUrl.lastIndexOf('/') + 1).split('.')[0],
+      isLogin: !!data.isLogin,
+    };
+  }
+
+  function encWbi(params, imgKey, subKey) {
+    const mixinKey = MIXIN_KEY_ENC_TAB.map(function (i) { return (imgKey + subKey)[i] || ''; }).join('').slice(0, 32);
+    const wts = Math.round(Date.now() / 1000);
+    const query = Object.assign({}, params, { wts: wts });
+    const parts = [];
+    Object.keys(query).sort().forEach(function (k) {
+      const v = String(query[k]).replace(/[!'()*]/g, '');
+      parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+    });
+    const q = parts.join('&');
+    return q + '&w_rid=' + md5(q + mixinKey);
+  }
+
+  async function fetchSubtitleTracks(bvid, cid) {
+    let keys = null;
+    try { keys = await getWbiKeys(); } catch (e) { /* 签名失败时走旧接口兜底 */ }
+    const params = { bvid: bvid, cid: cid };
+    let url;
+    let res;
+    if (keys && keys.imgKey && keys.subKey) {
+      url = 'https://api.bilibili.com/x/player/wbi/v2?' + encWbi(params, keys.imgKey, keys.subKey);
+      try {
+        res = await requestJson(url, { credentials: true });
+      } catch (e) { res = null; }
+    }
+    if (!res || res.code !== 0) {
+      try {
+        res = await requestJson('https://api.bilibili.com/x/player/v2?' + new URLSearchParams(params).toString(), { credentials: true });
+      } catch (e) { res = null; }
+    }
+    if (!res) throw new Error('字幕接口请求失败（可能被风控或网络异常）');
+    if (res.code !== 0) throw new Error('字幕接口返回错误：' + (res.message || res.code));
+    const sub = (res.data && res.data.subtitle) || {};
+    return {
+      tracks: Array.isArray(sub.subtitles) ? sub.subtitles : [],
+      aiStatus: sub.ai_status,
+      needLogin: !!(res.data && res.data.need_login_subtitle),
+      isLogin: keys ? keys.isLogin : null,
+    };
+  }
+
+  async function fetchSubtitleBody(rawUrl) {
+    let u = String(rawUrl || '').trim();
+    if (!u) throw new Error('该字幕轨没有下载地址');
+    if (u.startsWith('//')) u = 'https:' + u;
+    else if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+    const r = await httpRequest({ url: u, headers: { Referer: 'https://www.bilibili.com/' }, timeout: 20000 });
+    if (r.status < 200 || r.status >= 300) throw new Error('字幕文件下载失败（HTTP ' + r.status + '）');
+    let j;
+    try { j = JSON.parse(r.text); } catch (e) { throw new Error('字幕文件不是有效的 JSON'); }
+    const body = Array.isArray(j.body) ? j.body : [];
+    return body
+      .map(function (it) { return { from: Number(it.from), to: Number(it.to), content: String(it.content || '').trim() }; })
+      .filter(function (c) { return c.content && isFinite(c.from) && isFinite(c.to); })
+      .sort(function (a, b) { return a.from - b.from; });
+  }
+
+  /* ============================================================
+   * 状态
+   * ============================================================ */
+  function saveCfg(cfg) {
+    const obj = {};
+    obj[CFG_KEY] = cfg;
+    return storageSet(obj);
+  }
+
+  // 截图相关数据模型：{ id, t, label, dataUrl, caption, include, createdAt }
+  const state = {
+    hrefKey: '',
+    bvid: '',
+    cid: 0,
+    aid: 0,
+    page: 1,
+    title: '',
+    part: '',
+    duration: 0,
+    isLogin: null,
+    needLogin: false,
+    tracks: [],
+    trackIndex: -1,
+    cues: [],
+    activeIndex: -1,
+    query: '',
+    tab: 'subs',
+    notes: '',
+    notesLoading: false,
+    notesKey: '',
+    shotDescMap: {},
+    shots: [],
+    asrCues: null,
+    asrRunning: false,
+    asrJobId: '',
+    asrProgress: '',
+    asrError: '',
+    cfg: Object.assign({}, DEFAULT_CFG),
+  };
+
+  let boundVideo = null;
+  let cueEls = [];
+  let flashTimer = null;
+  let asrAttentionTimer = null;
+  let toastTimer = null;
+  let notesGenToken = 0;
+  let panelPref = null; // '1' | '0' | null（未设置）
+
+  /* ============================================================
+   * 构建 UI（Shadow DOM 隔离页面样式）
+   * ============================================================ */
+  const host = document.createElement('div');
+  host.id = 'bili-subnote-host';
+  document.documentElement.appendChild(host);
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  shadow.innerHTML = `
+<style>
+  :host { all: initial; }
+  *, *::before, *::after { box-sizing: border-box; }
+  .fab {
+    position: fixed; right: 18px; bottom: 150px; z-index: 2147483000;
+    display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px;
+    background: #00aeec; color: #fff; border: none; border-radius: 18px;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px; font-weight: 600; line-height: 1; cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0, 174, 236, 0.35);
+  }
+  .fab:hover { background: #0aa0d8; }
+  .fab.hidden, .panel.hidden { display: none !important; }
+  .panel {
+    position: fixed; top: 0; right: 0; bottom: 0; width: 404px; max-width: 94vw; z-index: 2147483001;
+    display: flex; flex-direction: column; background: #fff; color: #18191c;
+    border-left: 1px solid #e3e5e7; box-shadow: -6px 0 24px rgba(0, 0, 0, 0.14);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px; line-height: 1.55; text-align: left;
+  }
+  .hd { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px 8px; border-bottom: 1px solid #eef0f2; flex: none; }
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; color: #18191c; }
+  .badge { font-size: 11px; font-weight: 600; color: #00aeec; background: #e6f7fd; border-radius: 4px; padding: 1px 6px; }
+  .x { border: none; background: transparent; padding: 0 4px; margin: 0; font-size: 22px; line-height: 1; color: #9499a0; cursor: pointer; }
+  .x:hover { color: #18191c; }
+  .vbox { padding: 8px 14px 10px; border-bottom: 1px solid #eef0f2; background: #fafbfc; flex: none; }
+  .vtitle { font-size: 13px; font-weight: 600; color: #18191c; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vmeta { margin-top: 2px; font-size: 11px; color: #9499a0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tabs { display: flex; gap: 4px; padding: 0 14px; border-bottom: 1px solid #eef0f2; flex: none; }
+  .tab { border: none; background: none; margin: 0; padding: 10px 12px; font-family: inherit; font-size: 13px; font-weight: 500; color: #61666d; cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: #00aeec; border-bottom-color: #00aeec; }
+  .view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .view.hidden { display: none; }
+  .subs-toolbar { display: flex; align-items: center; gap: 6px; padding: 10px 12px 6px; flex: none; }
+  .subs-toolbar .btn { flex: none; height: 30px; padding: 0 9px; white-space: nowrap; color: #0b7fb0; border-color: #bfe6f7; background: #f2f8fc; font-weight: 600; }
+  .subs-toolbar .btn:hover:not(:disabled) { border-color: #00aeec; color: #0b7fb0; }
+  .subs-toolbar .btn:disabled { color: #9499a0; border-color: #e3e5e7; background: #fafbfc; }
+  .subs-toolbar select { flex: 1; min-width: 0; height: 30px; padding: 0 4px; border: 1px solid #e3e5e7; border-radius: 6px; background: #fff; color: #18191c; font-family: inherit; font-size: 12px; outline: none; }
+  .subs-toolbar input[type="text"] { width: 96px; height: 30px; padding: 0 8px; border: 1px solid #e3e5e7; border-radius: 6px; font-family: inherit; font-size: 12px; color: #18191c; outline: none; }
+  .subs-toolbar select:focus, .subs-toolbar input[type="text"]:focus { border-color: #00aeec; }
+  .follow { display: flex; align-items: center; gap: 3px; font-size: 12px; color: #61666d; white-space: nowrap; cursor: pointer; }
+  .follow input { margin: 0; }
+  .status { font-size: 12px; color: #9499a0; }
+  .status.err { color: #e5484d; }
+  #subStatus { padding: 0 14px; flex: none; }
+  #subStatus:not(:empty) { padding: 7px 14px; }
+  .sub-list { flex: 1; min-height: 0; overflow-y: auto; position: relative; padding: 4px 8px 12px; }
+  .cue { display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+  .cue:hover { background: #f2f8fc; }
+  .cue.hidden { display: none; }
+  .cue .ts { flex: none; width: 46px; padding-top: 2px; font-size: 11px; color: #9499a0; font-variant-numeric: tabular-nums; }
+  .cue .tx { flex: 1; min-width: 0; font-size: 13px; color: #18191c; }
+  .cue.active { background: #e6f7fd; }
+  .cue.active .ts { color: #00aeec; font-weight: 700; }
+  .cue.active .tx { color: #0b7fb0; font-weight: 600; }
+  .empty { padding: 36px 22px; text-align: center; color: #9499a0; font-size: 13px; line-height: 1.9; white-space: pre-line; }
+  .empty .asr-cta { margin-top: 12px; white-space: normal; }
+  .empty .asr-tip { margin-top: 10px; font-size: 11px; color: #b4b2a9; white-space: normal; line-height: 1.6; }
+  .empty .asr-cta.asr-attention,
+  .btn.asr-attention { outline: 2px solid #00aeec; outline-offset: 2px; box-shadow: 0 0 0 5px rgba(0, 174, 236, 0.18); }
+  @media (prefers-reduced-motion: no-preference) {
+    .asr-attention { animation: asrPulse 0.9s ease-in-out 2; }
+    @keyframes asrPulse { 50% { box-shadow: 0 0 0 9px rgba(0, 174, 236, 0.06); } }
+  }
+  .subs-footer, .notes-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 12px; border-top: 1px solid #eef0f2; background: #fafbfc; flex: none; }
+  .btn { height: 28px; padding: 0 10px; margin: 0; border: 1px solid #e3e5e7; background: #fff; border-radius: 6px; font-family: inherit; font-size: 12px; line-height: 1; color: #18191c; cursor: pointer; }
+  .btn:hover:not(:disabled) { border-color: #00aeec; color: #00aeec; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary { background: #00aeec; border-color: #00aeec; color: #fff; font-weight: 600; }
+  .btn.primary:hover:not(:disabled) { background: #0aa0d8; border-color: #0aa0d8; color: #fff; }
+  .notes-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px 16px; }
+  .ai-settings { margin: 0 0 10px; padding: 0 10px; border: 1px solid #eef0f2; border-radius: 8px; background: #fafbfc; }
+  .ai-settings summary { padding: 8px 0; font-size: 12px; font-weight: 600; color: #61666d; cursor: pointer; outline: none; }
+  .fld { margin: 6px 0; }
+  .fld label { display: block; margin-bottom: 3px; font-size: 11px; color: #61666d; }
+  .fld input, .fld select, .fld textarea { width: 100%; padding: 6px 8px; border: 1px solid #e3e5e7; border-radius: 6px; background: #fff; color: #18191c; font-family: inherit; font-size: 12px; line-height: 1.4; outline: none; }
+  .fld input:focus, .fld select:focus, .fld textarea:focus { border-color: #00aeec; }
+  .fld textarea { min-height: 60px; resize: vertical; }
+  .hint { margin-top: 2px; font-size: 11px; line-height: 1.5; color: #9499a0; }
+  .cfgrow { display: flex; align-items: center; gap: 8px; margin: 8px 0 10px; }
+  .notes-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .notes-bar .status { flex: 1; min-width: 0; word-break: break-all; }
+  .notes-result { padding-bottom: 4px; }
+  .notes-result > .empty { padding: 28px 8px; text-align: left; }
+  .md { font-size: 13px; line-height: 1.7; color: #18191c; word-break: break-word; }
+  .md h2 { margin: 16px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #eef0f2; font-size: 16px; font-weight: 700; }
+  .md h3 { margin: 14px 0 6px; font-size: 14px; font-weight: 700; color: #0b7fb0; }
+  .md h4, .md h5 { margin: 10px 0 4px; font-size: 13px; font-weight: 600; }
+  .md p { margin: 6px 0; }
+  .md ul, .md ol { margin: 4px 0 8px; padding-left: 20px; }
+  .md li { margin: 3px 0; }
+  .md strong { font-weight: 700; }
+  .md code { padding: 1px 5px; border-radius: 4px; background: #f1f2f3; font-family: Consolas, Menlo, monospace; font-size: 12px; }
+  .md pre { margin: 8px 0; padding: 10px; border-radius: 8px; background: #f6f7f8; overflow: auto; }
+  .md pre code { padding: 0; background: none; }
+  .md blockquote { margin: 8px 0; padding: 6px 10px; border-left: 3px solid #00aeec; background: #f7fbfd; color: #444; }
+  .md hr { margin: 12px 0; border: none; border-top: 1px solid #eef0f2; }
+  .tbl-wrap { margin: 8px 0; overflow-x: auto; }
+  .md table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .md th, .md td { padding: 5px 7px; border: 1px solid #e3e5e7; text-align: left; vertical-align: top; }
+  .md th { background: #f6f7f8; font-weight: 600; white-space: nowrap; }
+  .tm { color: #00aeec; cursor: pointer; font-variant-numeric: tabular-nums; border-bottom: 1px dashed #99d9f2; }
+  .tm:hover { color: #0086b3; }
+  .quick-shot { margin-left: auto; align-self: center; height: 26px; padding: 0 9px; border-color: #bfe6f7; background: #f2f8fc; color: #0b7fb0; font-weight: 600; white-space: nowrap; }
+  .quick-shot:hover:not(:disabled) { border-color: #00aeec; color: #0b7fb0; }
+  .toast {
+    position: fixed; right: 20px; bottom: 200px; z-index: 2147483002; max-width: 280px;
+    padding: 9px 12px; border-radius: 8px; background: #18191c; color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 12px; line-height: 1.5; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22); pointer-events: none;
+  }
+  .toast.hidden { display: none; }
+  .toast.err { background: #d93a3f; }
+  .cue-shots { flex: none; display: flex; align-items: center; gap: 3px; margin-left: 4px; padding-top: 2px; }
+  .cue-shot-thumb { display: block; width: 38px; height: 22px; object-fit: cover; border-radius: 3px; border: 1px solid #e3e5e7; cursor: pointer; background: #f1f2f3; }
+  .cue-shot-more { font-size: 10px; color: #9499a0; }
+  .shots-tip { flex: none; display: flex; align-items: flex-start; gap: 8px; padding: 10px 14px 4px; font-size: 12px; line-height: 1.6; color: #9499a0; }
+  .shots-tip span { flex: 1; min-width: 0; }
+  .shots-tip .btn { flex: none; height: 24px; padding: 0 8px; font-size: 11px; }
+  .shot-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 12px 14px; }
+  .shot-card { display: flex; gap: 10px; margin-bottom: 8px; padding: 8px; border: 1px solid #eef0f2; border-radius: 8px; background: #fff; }
+  .shot-thumb { flex: none; width: 132px; height: auto; max-height: 96px; object-fit: cover; border-radius: 6px; border: 1px solid #eef0f2; background: #f1f2f3; cursor: pointer; }
+  .shot-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .shot-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #61666d; }
+  .shot-head .shot-time { font-weight: 600; }
+  .shot-inc { display: flex; align-items: center; gap: 3px; font-size: 11px; color: #61666d; cursor: pointer; white-space: nowrap; }
+  .shot-inc input { margin: 0; }
+  .shot-del { margin-left: auto; padding: 0 2px; border: none; background: transparent; font-family: inherit; font-size: 11px; color: #9499a0; cursor: pointer; }
+  .shot-del:hover { color: #e5484d; }
+  .shot-caption { width: 100%; min-height: 46px; padding: 5px 7px; border: 1px solid #e3e5e7; border-radius: 6px; font-family: inherit; font-size: 12px; line-height: 1.5; color: #18191c; resize: vertical; outline: none; }
+  .shot-caption:focus { border-color: #00aeec; }
+  .chk-line { margin: 7px 0; }
+  .chk { display: flex !important; align-items: center; gap: 5px; margin: 0 !important; font-size: 12px !important; color: #18191c !important; cursor: pointer; }
+  .chk input { width: auto !important; margin: 0; }
+  .shot-fig, figure.shot { display: block; margin: 9px 0; }
+  .shot-img { display: block; max-width: 100%; border-radius: 8px; border: 1px solid #e3e5e7; background: #f6f7f8; cursor: pointer; }
+  .shot-cap { display: block; margin-top: 4px; font-size: 12px; line-height: 1.5; color: #61666d; }
+</style>
+
+<button id="fab" class="fab" type="button" title="打开字幕侧栏">字幕 · AI</button>
+
+<aside id="panel" class="panel hidden">
+  <div class="hd">
+    <div class="brand">字幕笔记 <span class="badge">Bilibili</span></div>
+    <button id="closeBtn" class="x" type="button" title="收起">×</button>
+  </div>
+  <div class="vbox">
+    <div id="vtitle" class="vtitle">等待识别视频…</div>
+    <div id="vmeta" class="vmeta"></div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="subs" type="button">字幕列表</button>
+    <button class="tab" data-tab="shots" id="tabShots" type="button">截图</button>
+    <button class="tab" data-tab="notes" type="button">AI 笔记</button>
+    <button class="btn quick-shot" id="quickShot" type="button" title="截取当前画面并挂到当前时间点（快捷键 Alt+S）">截当前帧</button>
+  </div>
+
+  <section id="viewSubs" class="view">
+    <div class="subs-toolbar">
+      <select id="trackSel" title="字幕轨道"></select>
+      <input id="subSearch" type="text" placeholder="搜索字幕">
+      <label class="follow" title="播放时自动滚动到当前字幕"><input id="followChk" type="checkbox" checked>跟随</label>
+      <button class="btn" id="asrBtn" type="button" title="没有字幕时：下载本视频音频，用语音转写接口（Whisper 兼容）生成带时间戳的字幕">转写</button>
+    </div>
+    <div id="subStatus" class="status"></div>
+    <div id="subList" class="sub-list"></div>
+    <div class="subs-footer">
+      <button class="btn" data-export="srt" disabled type="button">SRT</button>
+      <button class="btn" data-export="vtt" disabled type="button">VTT</button>
+      <button class="btn" data-export="txt" disabled type="button">TXT</button>
+      <button class="btn" data-export="md" disabled type="button">Markdown</button>
+      <button class="btn" data-export="json" disabled type="button">JSON</button>
+      <span style="flex:1"></span>
+      <button class="btn" id="copyAll" disabled type="button">复制全文</button>
+    </div>
+  </section>
+
+  <section id="viewShots" class="view hidden">
+    <div class="shots-tip"><span>边看边点「截当前帧」（Alt+S），画面会挂到当前播放时间点；写一句备注，生成笔记时会放到对应章节里，也可以直接导出图文稿。</span><button id="clearShotsBtn" class="btn" type="button">清空</button></div>
+    <div id="shotList" class="shot-list"></div>
+  </section>
+
+  <section id="viewNotes" class="view hidden">
+    <div class="notes-scroll">
+      <details id="aiBox" class="ai-settings" open>
+        <summary>AI 设置（OpenAI 兼容接口）</summary>
+        <div class="fld">
+          <label for="cfgBase">接口地址 Base URL</label>
+          <input id="cfgBase" type="text" list="presetList" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false">
+          <datalist id="presetList">
+            <option value="https://api.deepseek.com/v1"></option>
+            <option value="https://api.openai.com/v1"></option>
+            <option value="https://dashscope.aliyuncs.com/compatible-mode/v1"></option>
+            <option value="https://open.bigmodel.cn/api/paas/v4"></option>
+            <option value="https://api.siliconflow.cn/v1"></option>
+            <option value="http://localhost:11434/v1"></option>
+          </datalist>
+          <div class="hint">DeepSeek / OpenAI / 通义千问 / 智谱 / 硅基流动 / Ollama 均可，末尾会自动补 /chat/completions</div>
+        </div>
+        <div class="fld">
+          <label for="cfgKey">API Key</label>
+          <input id="cfgKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
+          <div class="hint">只保存在本机浏览器扩展存储（chrome.storage.local）中，不会发送到除该接口以外的任何地方</div>
+        </div>
+        <div class="fld">
+          <label for="cfgModel">模型</label>
+          <input id="cfgModel" type="text" list="modelList" placeholder="deepseek-chat" autocomplete="off" spellcheck="false">
+          <datalist id="modelList">
+            <option value="deepseek-chat"></option>
+            <option value="deepseek-reasoner"></option>
+            <option value="gpt-4o-mini"></option>
+            <option value="qwen-plus"></option>
+            <option value="glm-4-flash"></option>
+            <option value="Qwen/Qwen2.5-7B-Instruct"></option>
+          </datalist>
+        </div>
+        <div class="fld">
+          <label for="cfgStyle">笔记风格</label>
+          <select id="cfgStyle">
+            <option value="outline">课程大纲（分章节 + 时间戳）</option>
+            <option value="timeline">时间轴速览（每分钟一条）</option>
+            <option value="brief">精简要点</option>
+            <option value="custom">自定义提示词</option>
+          </select>
+        </div>
+        <div class="fld" id="customWrap" style="display:none">
+          <label for="cfgPrompt">自定义提示词</label>
+          <textarea id="cfgPrompt" placeholder="例如：按“问题-方法-结论”的结构整理，重点保留所有代码、公式、参数…"></textarea>
+        </div>
+        <div class="fld chk-line">
+          <label class="chk"><input id="cfgUseShots" type="checkbox" checked> 生成笔记时包含我的截图</label>
+        </div>
+        <div class="fld">
+          <label for="cfgVModel">视觉模型（可选，给没写备注的截图生成画面描述）</label>
+          <input id="cfgVModel" type="text" list="vmodelList" placeholder="留空 = 不读图，仅用你写的备注" autocomplete="off" spellcheck="false">
+          <datalist id="vmodelList">
+            <option value="qwen-vl-plus"></option>
+            <option value="qwen-vl-max"></option>
+            <option value="glm-4v-flash"></option>
+            <option value="gpt-4o-mini"></option>
+            <option value="gemini-2.5-flash"></option>
+          </datalist>
+          <div class="hint">留空时不会上传截图，图注直接用备注。视觉模型默认复用上面的接口地址与 Key</div>
+        </div>
+        <div class="fld" id="vFieldsWrap" style="display:none">
+          <label for="cfgVBase">视觉模型接口地址（留空复用上面的）</label>
+          <input id="cfgVBase" type="text" placeholder="留空 = 复用主接口地址" autocomplete="off" spellcheck="false">
+          <label for="cfgVKey" style="margin-top:5px">视觉模型 API Key（留空复用上面的）</label>
+          <input id="cfgVKey" type="password" placeholder="留空 = 复用主 API Key" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="fld chk-line">
+          <label class="chk"><input id="cfgNoUpload" type="checkbox"> 绝不上传截图（即使配了视觉模型）</label>
+        </div>
+        <div class="cfgrow">
+          <button class="btn" id="cfgSave" type="button">保存设置</button>
+          <button class="btn" id="cfgTest" type="button">测试连接</button>
+          <span id="cfgStatus" class="status" style="flex:1;min-width:0;word-break:break-all"></span>
+        </div>
+      </details>
+
+      <details id="asrBox" class="ai-settings">
+        <summary>语音转写设置（Whisper 兼容 / DeepSeek，无字幕视频用）</summary>
+        <div class="fld">
+          <label for="cfgAsrType">转写接口类型</label>
+          <select id="cfgAsrType">
+            <option value="whisper">Whisper 兼容（/audio/transcriptions，句级时间戳）</option>
+            <option value="deepseek">DeepSeek 语音识别（/v1/tools/asr，估算时间轴）</option>
+          </select>
+          <div class="hint">Whisper 兼容：Groq / OpenAI / 硅基流动 / 本地 faster-whisper-server、whisper.cpp server。DeepSeek：直接用 DeepSeek API Key 转写（自动识别语种），但返回整段文本、无句级时间戳，程序按句长在每 60 秒内估算时间。</div>
+        </div>
+        <div class="fld">
+          <label for="cfgAsrBase">转写接口地址 Base URL</label>
+          <input id="cfgAsrBase" type="text" list="asrPresetList" placeholder="https://api.groq.com/openai/v1" autocomplete="off" spellcheck="false">
+          <datalist id="asrPresetList">
+            <option value="https://api.deepseek.com"></option>
+            <option value="https://api.groq.com/openai/v1"></option>
+            <option value="https://api.openai.com/v1"></option>
+            <option value="https://api.siliconflow.cn/v1"></option>
+            <option value="http://localhost:8000/v1"></option>
+            <option value="http://127.0.0.1:8080/v1"></option>
+          </datalist>
+          <div class="hint">DeepSeek 填 https://api.deepseek.com 即可（自动补 /v1/tools/asr）；Whisper 接口自动补 /audio/transcriptions。</div>
+        </div>
+        <div class="fld">
+          <label for="cfgAsrKey">转写 API Key（本地服务可留空）</label>
+          <input id="cfgAsrKey" type="password" placeholder="gsk_... / sk-..." autocomplete="off" spellcheck="false">
+          <div class="hint">和上面的 AI 模型 Key 分开保存；DeepSeek 模式直接填 DeepSeek API Key</div>
+        </div>
+        <div class="fld" id="asrModelFld">
+          <label for="cfgAsrModel">转写模型（Whisper 模式必填）</label>
+          <input id="cfgAsrModel" type="text" list="asrModelList" placeholder="whisper-large-v3-turbo" autocomplete="off" spellcheck="false">
+          <datalist id="asrModelList">
+            <option value="whisper-large-v3-turbo"></option>
+            <option value="whisper-large-v3"></option>
+            <option value="whisper-1"></option>
+            <option value="FunAudioLLM/SenseVoiceSmall"></option>
+          </datalist>
+        </div>
+        <div class="fld" id="asrLangFld">
+          <label for="cfgAsrLang">语音语言（Whisper 模式）</label>
+          <select id="cfgAsrLang">
+            <option value="zh">中文（zh）</option>
+            <option value="en">英文（en）</option>
+            <option value="auto">自动检测</option>
+          </select>
+          <div class="hint">DeepSeek 会自动识别语种，无需设置</div>
+        </div>
+        <div class="hint">Whisper：音频按 fMP4 分片重组（约 5 分钟/段）直接上传，保留句级时间戳。DeepSeek：音频在本机解码为 16k 单声道 WAV，每 60 秒一段上传（满足 ≤8MiB、≤120 秒限制），返回文本后按句长估算每句时间。结果会缓存，同一视频不重复扣费。</div>
+      </details>
+
+      <div class="notes-bar">
+        <button class="btn primary" id="genBtn" type="button">生成笔记</button>
+        <span id="noteStatus" class="status"></span>
+      </div>
+      <div id="notesResult" class="notes-result md"></div>
+    </div>
+    <div class="notes-footer">
+      <button class="btn" id="copyMd" type="button" disabled title="复制纯 Markdown 文本（不含图片数据）">复制 MD</button>
+      <button class="btn" id="dlMd" type="button" disabled title="下载 .md，截图以 base64 内嵌，可直接在 Typora / Obsidian 查看">下载 .md</button>
+      <button class="btn" id="dlHtml" type="button" disabled title="下载自包含 HTML，离线可看，时间戳和截图可点击回到原视频">下载 HTML</button>
+      <button class="btn" id="plainHtml" type="button" disabled title="不调用 AI，直接用当前字幕和截图生成图文稿">图文稿 HTML</button>
+    </div>
+  </section>
+</aside>
+<div id="toast" class="toast hidden"></div>
+`;
+
+  const qs = function (sel) { return shadow.querySelector(sel); };
+  const fabEl = qs('#fab');
+  const panelEl = qs('#panel');
+  const closeBtn = qs('#closeBtn');
+  const vtitleEl = qs('#vtitle');
+  const vmetaEl = qs('#vmeta');
+  const trackSelEl = qs('#trackSel');
+  const subSearchEl = qs('#subSearch');
+  const followChk = qs('#followChk');
+  const asrBtn = qs('#asrBtn');
+  const subStatusEl = qs('#subStatus');
+  const subListEl = qs('#subList');
+  const copyAllBtn = qs('#copyAll');
+  const viewSubsEl = qs('#viewSubs');
+  const viewShotsEl = qs('#viewShots');
+  const viewNotesEl = qs('#viewNotes');
+  const tabShotsBtn = qs('#tabShots');
+  const quickShotBtn = qs('#quickShot');
+  const shotListEl = qs('#shotList');
+  const clearShotsBtn = qs('#clearShotsBtn');
+  const toastEl = qs('#toast');
+  const aiBoxEl = qs('#aiBox');
+  const cfgBaseEl = qs('#cfgBase');
+  const cfgKeyEl = qs('#cfgKey');
+  const cfgModelEl = qs('#cfgModel');
+  const cfgStyleEl = qs('#cfgStyle');
+  const cfgPromptEl = qs('#cfgPrompt');
+  const customWrapEl = qs('#customWrap');
+  const cfgUseShotsEl = qs('#cfgUseShots');
+  const cfgVModelEl = qs('#cfgVModel');
+  const cfgVBaseEl = qs('#cfgVBase');
+  const cfgVKeyEl = qs('#cfgVKey');
+  const cfgNoUploadEl = qs('#cfgNoUpload');
+  const vFieldsWrapEl = qs('#vFieldsWrap');
+  const asrBoxEl = qs('#asrBox');
+  const cfgAsrTypeEl = qs('#cfgAsrType');
+  const cfgAsrBaseEl = qs('#cfgAsrBase');
+  const cfgAsrKeyEl = qs('#cfgAsrKey');
+  const cfgAsrModelEl = qs('#cfgAsrModel');
+  const cfgAsrLangEl = qs('#cfgAsrLang');
+  const asrModelFldEl = qs('#asrModelFld');
+  const asrLangFldEl = qs('#asrLangFld');
+  const cfgSaveBtn = qs('#cfgSave');
+  const cfgTestBtn = qs('#cfgTest');
+  const cfgStatusEl = qs('#cfgStatus');
+  const genBtn = qs('#genBtn');
+  const noteStatusEl = qs('#noteStatus');
+  const notesResultEl = qs('#notesResult');
+  const copyMdBtn = qs('#copyMd');
+  const dlMdBtn = qs('#dlMd');
+  const dlHtmlBtn = qs('#dlHtml');
+  const plainHtmlBtn = qs('#plainHtml');
+  const exportBtns = Array.from(shadow.querySelectorAll('[data-export]'));
+  const tabBtns = Array.from(shadow.querySelectorAll('.tab'));
+
+  /* ============================================================
+   * 播放器 & 时间同步
+   * ============================================================ */
+  function getVideo() {
+    return (
+      document.querySelector('.bpx-player-video-wrap video') ||
+      document.querySelector('#bilibili-player video') ||
+      document.querySelector('video')
+    );
+  }
+
+  function seek(t) {
+    const v = getVideo();
+    if (!v) { flashSubStatus('未找到播放器，请刷新页面重试', true); return; }
+    try { v.currentTime = Math.max(0, Number(t) || 0); } catch (e) { /* ignore */ }
+    onTimeUpdate();
+  }
+
+  function bindVideo(v) {
+    if (!v) return;
+    if (boundVideo === v) return;
+    if (boundVideo) {
+      boundVideo.removeEventListener('timeupdate', onTimeUpdate);
+      boundVideo.removeEventListener('seeked', onTimeUpdate);
+    }
+    boundVideo = v;
+    v.addEventListener('timeupdate', onTimeUpdate);
+    v.addEventListener('seeked', onTimeUpdate);
+  }
+
+  function onTimeUpdate() {
+    if (!state.cues.length) {
+      if (state.activeIndex !== -1) setActive(-1);
+      return;
+    }
+    const v = getVideo();
+    if (!v) return;
+    const t = v.currentTime;
+    let lo = 0, hi = state.cues.length - 1, idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (state.cues[mid].from <= t) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    if (idx !== state.activeIndex) setActive(idx);
+  }
+
+  function keepVisible(el) {
+    if (!el || !subListEl) return;
+    const top = el.offsetTop;
+    const bottom = top + el.offsetHeight;
+    const viewTop = subListEl.scrollTop;
+    const viewBottom = viewTop + subListEl.clientHeight;
+    if (top < viewTop + 4) subListEl.scrollTop = Math.max(0, top - 10);
+    else if (bottom > viewBottom - 4) subListEl.scrollTop = bottom - subListEl.clientHeight + 10;
+  }
+
+  function setActive(idx) {
+    const prev = state.activeIndex;
+    state.activeIndex = idx;
+    if (prev >= 0 && cueEls[prev]) cueEls[prev].classList.remove('active');
+    if (idx >= 0 && cueEls[idx]) {
+      cueEls[idx].classList.add('active');
+      if (followChk.checked && state.tab === 'subs' && !panelEl.classList.contains('hidden')) {
+        keepVisible(cueEls[idx]);
+      }
+    }
+  }
+
+  /* ============================================================
+   * 字幕列表渲染
+   * ============================================================ */
+  function setSubStatus(text, isErr) {
+    subStatusEl.textContent = text || '';
+    subStatusEl.classList.toggle('err', !!isErr);
+  }
+
+  function flashSubStatus(text, isErr) {
+    setSubStatus(text, isErr);
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(function () {
+      flashTimer = null;
+      if (subStatusEl.textContent === text) subStatusEl.textContent = '';
+    }, 2500);
+  }
+
+  function updateExportButtons() {
+    const enabled = state.cues.length > 0;
+    exportBtns.forEach(function (b) { b.disabled = !enabled; });
+    copyAllBtn.disabled = !enabled;
+  }
+
+  function renderSubPlaceholder(text) {
+    cueEls = [];
+    state.activeIndex = -1;
+    subListEl.innerHTML = '<div class="empty">' + esc(text) + '</div>';
+  }
+
+  // 无字幕时的占位：附带「语音转写生成字幕」按钮
+  function renderNoSubtitlePlaceholder(text) {
+    renderSubPlaceholder(text);
+    const empty = subListEl.querySelector('.empty');
+    if (!empty) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn primary asr-cta';
+    btn.textContent = state.asrRunning ? '转写中…' : '语音转写生成字幕';
+    btn.title = '下载本视频音频，用 Whisper 兼容接口转写为带时间戳的字幕';
+    btn.disabled = !!state.asrRunning;
+    empty.appendChild(btn);
+    const tip = document.createElement('div');
+    tip.className = 'asr-tip';
+    tip.textContent = '也可以随时点击字幕栏上方的「转写」按钮。';
+    empty.appendChild(tip);
+  }
+
+  function renderTrackSelect() {
+    trackSelEl.innerHTML = '';
+    state.tracks.forEach(function (tr, i) {
+      const opt = document.createElement('option');
+      const lan = String(tr.lan || '');
+      const isAI = /^ai-/i.test(lan);
+      let label = tr.lan_doc || lan || ('字幕 ' + (i + 1));
+      if (isAI && label.indexOf('AI') === -1) label += '（AI）';
+      opt.value = String(i);
+      opt.textContent = label;
+      trackSelEl.appendChild(opt);
+    });
+    if (state.trackIndex >= 0) trackSelEl.value = String(state.trackIndex);
+    trackSelEl.disabled = !state.tracks.length;
+  }
+
+  function pickDefaultTrack(tracks) {
+    if (!tracks.length) return -1;
+    function lanOf(t) { return String(t.lan || '').toLowerCase(); }
+    function isAI(t) { return /^ai-/.test(lanOf(t)); }
+    function hasUrl(t) { return !!String(t.subtitle_url || '').trim(); }
+    // 优先只在“有下载地址”的轨道里挑，避免选中 subtitle_url 为空的轨道
+    let pool = [];
+    tracks.forEach(function (t, i) { if (hasUrl(t)) pool.push(i); });
+    if (!pool.length) {
+      pool = tracks.map(function (_t, i) { return i; });
+    }
+    let i = pool.find(function (idx) { return /zh/.test(lanOf(tracks[idx])) && !isAI(tracks[idx]); });
+    if (i === undefined) i = pool.find(function (idx) { return /zh/.test(lanOf(tracks[idx])); });
+    if (i === undefined) i = pool.find(function (idx) { return !isAI(tracks[idx]); });
+    if (i === undefined) i = pool[0];
+    return i;
+  }
+
+  function renderSubList() {
+    cueEls = [];
+    state.activeIndex = -1;
+    subListEl.innerHTML = '';
+    if (!state.cues.length) {
+      renderSubPlaceholder('这里会显示当前视频的全部字幕。\n\n如果一直没有字幕，请看上方的提示。');
+      updateExportButtons();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    state.cues.forEach(function (c, i) {
+      const row = document.createElement('div');
+      row.className = 'cue';
+      row.dataset.i = String(i);
+      const ts = document.createElement('span');
+      ts.className = 'ts';
+      ts.textContent = fmtClock(c.from);
+      const tx = document.createElement('span');
+      tx.className = 'tx';
+      tx.textContent = c.content;
+      row.appendChild(ts);
+      row.appendChild(tx);
+      frag.appendChild(row);
+      cueEls[i] = row;
+    });
+    subListEl.appendChild(frag);
+    updateExportButtons();
+    subListEl.scrollTop = 0;
+    applyFilter();
+    decorateCueShots();
+    onTimeUpdate();
+  }
+
+  function findCueIndexAt(t) {
+    const cues = state.cues;
+    let lo = 0, hi = cues.length - 1, idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (cues[mid].from <= t) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return idx;
+  }
+
+  function applyFilter() {
+    const q = state.query;
+    for (let i = 0; i < cueEls.length; i++) {
+      const c = state.cues[i];
+      const el = cueEls[i];
+      if (!el || !c) continue;
+      const hit = !q || c.content.toLowerCase().indexOf(q) !== -1 || fmtClock(c.from).indexOf(q) !== -1;
+      el.classList.toggle('hidden', !hit);
+    }
+  }
+
+  /* ============================================================
+   * 解析当前视频 & 加载字幕
+   * ============================================================ */
+  function getHrefKey() {
+    const u = new URL(location.href);
+    if (/^\/video\/BV/.test(u.pathname)) {
+      return u.pathname + '|p=' + (u.searchParams.get('p') || '1');
+    }
+    if (/^\/bangumi\/play\/ep/.test(u.pathname)) {
+      return u.pathname;
+    }
+    if (/^\/(list|medialist)\//.test(u.pathname)) {
+      const bvid = u.searchParams.get('bvid') || '';
+      if (!bvid) return '';
+      return u.pathname + '|' + bvid + '|p=' + (u.searchParams.get('p') || '1');
+    }
+    return '';
+  }
+
+  async function resolveVideo() {
+    const u = new URL(location.href);
+    let bvid = (u.pathname.match(/\/video\/(BV[0-9A-Za-z]+)/) || [])[1] || u.searchParams.get('bvid') || '';
+    if (!/^BV[0-9A-Za-z]+$/.test(bvid)) bvid = '';
+    const page = parseInt(u.searchParams.get('p') || '1', 10) || 1;
+
+    // 番剧：尝试从页面初始状态取信息
+    if (!bvid && /^\/bangumi\//.test(u.pathname)) {
+      const st = window.__INITIAL_STATE__;
+      const ep = st && st.epInfo;
+      if (ep && ep.bvid) {
+        bvid = ep.bvid;
+        const infoRes = await requestJson('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), { credentials: true });
+        if (infoRes.code === 0 && infoRes.data) {
+          const d = infoRes.data;
+          return {
+            bvid: bvid,
+            aid: d.aid,
+            cid: (ep.cid || d.cid),
+            page: 1,
+            title: ep.title ? (d.title + ' · ' + ep.title) : d.title,
+            part: '',
+            duration: ep.duration || d.duration || 0,
+          };
+        }
+      }
+      throw new Error('暂不支持这个番剧页面（未识别到 BV 号）');
+    }
+    if (!bvid) throw new Error('未识别到 BV 号，请打开普通视频播放页（/video/BV...）');
+
+    const infoRes = await requestJson('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), { credentials: true });
+    if (!infoRes || infoRes.code !== 0 || !infoRes.data) {
+      throw new Error('获取视频信息失败：' + ((infoRes && infoRes.message) || '接口异常'));
+    }
+    const d = infoRes.data;
+    const pages = Array.isArray(d.pages) ? d.pages : [];
+    const pg = pages[page - 1] || pages[0] || { cid: d.cid, part: '', duration: d.duration };
+    return {
+      bvid: bvid,
+      aid: d.aid,
+      cid: pg.cid || d.cid,
+      page: page,
+      title: d.title || '',
+      part: pg.part || '',
+      duration: pg.duration || d.duration || 0,
+    };
+  }
+
+  function updateHeader() {
+    vtitleEl.textContent = state.title || '未命名视频';
+    vtitleEl.title = state.title || '';
+    const bits = [];
+    if (state.bvid) bits.push(state.bvid);
+    if (state.page > 1 && state.part) bits.push('P' + state.page + ' ' + state.part);
+    if (state.duration) {
+      const s = Number(state.duration) || 0;
+      bits.push(fmtClock(s));
+    }
+    vmetaEl.textContent = bits.join(' · ');
+  }
+
+  function resetForNewVideo() {
+    state.bvid = ''; state.cid = 0; state.aid = 0; state.page = 1;
+    state.title = ''; state.part = ''; state.duration = 0;
+    state.isLogin = null; state.needLogin = false;
+    if (state.asrRunning && state.asrJobId) {
+      try {
+        chrome.runtime.sendMessage({ type: 'asrCancel', jobId: state.asrJobId }, function () { void chrome.runtime.lastError; });
+      } catch (e) { /* ignore */ }
+    }
+    state.tracks = []; state.trackIndex = -1; state.cues = [];
+    state.activeIndex = -1; state.query = ''; state.notesLoading = false;
+    state.notes = ''; state.notesKey = '';
+    state.shots = []; state.shotDescMap = {};
+    state.asrCues = null; state.asrRunning = false; state.asrJobId = ''; state.asrProgress = ''; state.asrError = '';
+    notesGenToken++;
+    subSearchEl.value = '';
+    trackSelEl.innerHTML = '';
+    trackSelEl.disabled = true;
+    vtitleEl.textContent = '加载中…';
+    vmetaEl.textContent = '';
+    setSubStatus('');
+    renderSubPlaceholder('正在加载视频信息…');
+    updateExportButtons();
+    setNoteStatus('');
+    renderNotesPlaceholder();
+    refreshShotsViews();
+    updateAsrUi();
+    updateGenUI(false);
+  }
+
+  async function loadVideo() {
+    const key = getHrefKey();
+    if (!key) return;
+    if (key === state.hrefKey) return;
+    state.hrefKey = key;
+    resetForNewVideo();
+    try {
+      const v = await resolveVideo();
+      if (state.hrefKey !== key) return;
+      state.bvid = v.bvid; state.cid = v.cid; state.aid = v.aid;
+      state.page = v.page; state.title = v.title; state.part = v.part; state.duration = v.duration;
+      updateHeader();
+
+      // 读取当前视频已保存的截图与缓存的语音转写字幕
+      const sk = shotsKey();
+      const ak = asrKey();
+      const store = await storageGet([sk, ak]);
+      if (state.hrefKey !== key) return;
+      state.shots = sanitizeShots(store[sk]);
+      state.shotDescMap = {};
+      refreshShotsViews();
+      state.asrCues = sanitizeAsrCues(store[ak]);
+      updateAsrUi();
+
+      renderSubPlaceholder('正在获取字幕轨…');
+      const res = await fetchSubtitleTracks(v.bvid, v.cid);
+      if (state.hrefKey !== key) return;
+      state.isLogin = res.isLogin;
+      state.needLogin = !!res.needLogin;
+      const native = res.tracks || [];
+      const hasCachedAsr = !!(state.asrCues && state.asrCues.length);
+      if (hasCachedAsr) {
+        state.tracks = native.concat([{ lan: 'asr', lan_doc: '语音转写（自动生成）', subtitle_url: '', asr: true }]);
+      } else {
+        state.tracks = native.slice();
+      }
+      const asrIdx = hasCachedAsr ? state.tracks.length - 1 : -1;
+      const nativeHasUrl = native.some(function (t) { return !!String(t.subtitle_url || '').trim(); });
+
+      if (!state.tracks.length) {
+        renderTrackSelect();
+        updateExportButtons();
+        let tip = '这个视频没有可用的字幕轨（没有 CC 字幕，也没有 AI 字幕）。\n\n点下方「语音转写生成字幕」即可兜底：扩展会下载本视频音频，调用你配置的语音转写接口（Whisper 兼容接口，或 DeepSeek 语音识别），自动生成带时间戳的字幕（之后可导出、做笔记）。\n\n首次使用请先到「AI 笔记 → 语音转写设置」选好接口类型，填好地址、Key 和模型。';
+        if (state.isLogin === false || state.needLogin) {
+          tip += '\n\n提示：当前未登录或接口要求登录，平台字幕获取不到；语音转写直接从音频转写，不依赖登录。';
+        }
+        renderNoSubtitlePlaceholder(tip);
+        return;
+      }
+
+      if (hasCachedAsr && !nativeHasUrl) {
+        // 平台没有可用字幕地址（或本来就没字幕），直接展示缓存/刚生成的语音转写
+        state.trackIndex = asrIdx;
+        renderTrackSelect();
+        state.cues = state.asrCues.slice();
+        state.activeIndex = -1;
+        setSubStatus('');
+        renderSubList();
+        return;
+      }
+
+      state.trackIndex = pickDefaultTrack(nativeHasUrl ? state.tracks.slice(0, native.length) : state.tracks);
+      renderTrackSelect();
+      await loadTrack(state.trackIndex);
+    } catch (err) {
+      if (state.hrefKey !== key) return;
+      renderSubPlaceholder('加载失败：' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function loadTrack(idx) {
+    const key = state.hrefKey;
+    const track = state.tracks[idx];
+    if (!track) return;
+    if (!state.asrRunning) state.asrError = '';
+    state.trackIndex = idx;
+    trackSelEl.value = String(idx);
+    state.cues = [];
+    state.activeIndex = -1;
+    updateExportButtons();
+    if (track.asr) {
+      // 语音转写生成的合成字幕轨（不发网络请求）
+      state.query = '';
+      subSearchEl.value = '';
+      applyFilter();
+      const cues = state.asrCues || [];
+      if (!cues.length) {
+        renderNoSubtitlePlaceholder('语音转写字幕为空，可以点下方按钮重新转写。');
+        return;
+      }
+      state.cues = cues.slice();
+      setSubStatus('');
+      renderSubList();
+      return;
+    }
+    renderSubPlaceholder('正在下载字幕…');
+    setSubStatus('');
+    try {
+      const cues = await fetchSubtitleBody(track.subtitle_url);
+      if (state.hrefKey !== key || state.trackIndex !== idx) return;
+      state.cues = cues;
+      if (!cues.length) {
+        renderSubPlaceholder('这条字幕轨是空的（可能是 AI 字幕尚未生成完成）。\n\n可以稍后刷新重试、切换上方其它字幕轨，或点「转写」用语音识别生成字幕。');
+        return;
+      }
+      renderSubList();
+    } catch (err) {
+      if (state.hrefKey !== key || state.trackIndex !== idx) return;
+      renderSubPlaceholder('字幕加载失败：' + (err && err.message ? err.message : String(err)) + '\n\n可尝试刷新页面、登录 B 站账号，或点「转写」用语音识别生成字幕。');
+    }
+  }
+
+  /* ============================================================
+   * 无字幕兜底：语音转写（下载音频 → offscreen 分段调用 Whisper 兼容接口）
+   * ============================================================ */
+  function asrKey() {
+    return 'asr_cues_' + (state.bvid || 'na') + '_' + (state.cid || 0);
+  }
+
+  function sanitizeAsrCues(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(function (c) {
+      return { from: Number(c && c.from), to: Number(c && c.to), content: String((c && c.content) || '').trim() };
+    }).filter(function (c) {
+      return c.content && isFinite(c.from) && isFinite(c.to) && c.to > c.from;
+    }).sort(function (a, b) { return a.from - b.from; });
+  }
+
+  function updateAsrUi() {
+    if (asrBtn) {
+      asrBtn.disabled = !!state.asrRunning;
+      asrBtn.textContent = state.asrRunning ? '转写中…' : '转写';
+    }
+    Array.prototype.slice.call(subListEl.querySelectorAll('.asr-cta')).forEach(function (b) {
+      b.disabled = !!state.asrRunning;
+      b.textContent = state.asrRunning ? '转写中…' : '语音转写生成字幕';
+    });
+  }
+
+  function focusAsrCta() {
+    const el = subListEl.querySelector('.asr-cta') || asrBtn;
+    if (!el) return;
+    try { el.classList.add('asr-attention'); } catch (e) { /* ignore */ }
+    try {
+      if (!el.disabled && typeof el.focus === 'function') el.focus({ preventScroll: true });
+    } catch (e) {
+      try { el.focus(); } catch (e2) { /* ignore */ }
+    }
+    try { if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest' }); } catch (e) { /* ignore */ }
+    if (asrAttentionTimer) clearTimeout(asrAttentionTimer);
+    asrAttentionTimer = setTimeout(function () {
+      asrAttentionTimer = null;
+      try { el.classList.remove('asr-attention'); } catch (e) { /* ignore */ }
+    }, 2600);
+  }
+
+  // 无字幕时点「生成笔记」：切到字幕列表并引导用户去语音转写
+  function guideToAsrFromNotes() {
+    switchTab('subs');
+    if (state.asrRunning) {
+      const progress = state.asrProgress || '进行中';
+      setNoteStatus('语音转写正在进行中（' + progress + '），完成后即可生成笔记。', false);
+      if (!subStatusEl.textContent) setSubStatus(progress);
+      focusAsrCta();
+      return;
+    }
+    if (state.asrError) {
+      setNoteStatus(state.asrError + '；请先解决后再生成笔记。', true);
+      setSubStatus(state.asrError, true);
+      focusAsrCta();
+      return;
+    }
+    const cta = subListEl.querySelector('.asr-cta');
+    if (cta) {
+      setNoteStatus('当前没有可用字幕：请到「字幕列表」点击「语音转写生成字幕」，转写完成后即可生成笔记。', true);
+      setSubStatus('这个视频没有可用字幕，请点击下方「语音转写生成字幕」。', false);
+      focusAsrCta();
+      return;
+    }
+    setNoteStatus('当前没有可用字幕：请重新选择字幕轨，或点击字幕栏上方的「转写」用语音识别生成字幕。', true);
+    setSubStatus('当前没有可用字幕：请重新选择字幕轨，或点「转写」用语音识别生成字幕。', true);
+    focusAsrCta();
+  }
+
+  async function startAsr() {
+    if (state.asrRunning) return;
+    state.asrError = '';
+    if (!state.bvid || !state.cid) { setSubStatus('还未识别到视频，请稍等或刷新页面', true); return; }
+    const cfg = readCfgFromForm();
+    const bad = validateAsrCfg(cfg);
+    if (bad) {
+      setSubStatus(bad, true);
+      switchTab('notes');
+      if (asrBoxEl) asrBoxEl.open = true;
+      if (aiBoxEl) aiBoxEl.open = false;
+      try {
+        let focusEl = cfgAsrBaseEl;
+        if (cfgAsrTypeEl && cfgAsrTypeEl.value === 'deepseek') {
+          if (cfg.asrBaseUrl) focusEl = cfgAsrKeyEl;
+        } else if (cfg.asrBaseUrl) {
+          focusEl = cfg.asrModel ? cfgAsrKeyEl : cfgAsrModelEl;
+        }
+        focusEl.focus();
+      } catch (e) { /* ignore */ }
+      return;
+    }
+    saveCfg(cfg);
+    state.cfg = cfg;
+
+    const jobId = 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    state.asrRunning = true;
+    state.asrJobId = jobId;
+    state.asrProgress = '正在获取音频流…';
+    updateAsrUi();
+    setSubStatus(state.asrProgress);
+
+    try {
+      // 1) 获取 DASH 音频地址（content 上下文 fetch 才带 B 站登录 Cookie）
+      const puUrl = 'https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(state.bvid) +
+        '&cid=' + encodeURIComponent(String(state.cid)) + '&fnval=16';
+      const pu = await requestJson(puUrl, { credentials: true });
+      if (state.asrJobId !== jobId) return;
+      if (!pu || pu.code !== 0 || !pu.data) throw new Error('获取音频流失败：' + ((pu && pu.message) || '接口异常'));
+      const dash = pu.data.dash || {};
+      const audios = Array.isArray(dash.audio) ? dash.audio.slice() : [];
+      if (!audios.length) throw new Error('这个视频没有可用的 DASH 音频流，无法转写');
+      audios.sort(function (a, b) { return (Number(a.bandwidth) || 0) - (Number(b.bandwidth) || 0); });
+      const pick = audios[0]; // 最低码率足够语音识别，文件最小
+      const urls = [pick.baseUrl || pick.base_url].concat(pick.backupUrl || pick.backup_url || []).filter(Boolean);
+      if (!urls.length) throw new Error('音频流地址为空');
+
+      // 2) 交给 background + offscreen 执行，进度与结果通过 asrEvent 回传
+      await new Promise(function (resolve, reject) {
+        try {
+          chrome.runtime.sendMessage({
+            type: 'asrStart',
+            jobId: jobId,
+            urls: urls,
+            duration: Number(state.duration) || 0,
+            cfg: {
+              provider: cfg.asrType || 'whisper',
+              baseUrl: cfg.asrBaseUrl,
+              apiKey: cfg.asrApiKey,
+              model: cfg.asrModel,
+              language: cfg.asrLang,
+            },
+          }, function (r) {
+            const err = chrome.runtime && chrome.runtime.lastError;
+            if (err) { reject(new Error(err.message || '扩展后台通信失败')); return; }
+            if (!r || !r.ok) { reject(new Error((r && r.error) || '无法启动转写任务')); return; }
+            resolve();
+          });
+        } catch (e) { reject(e); }
+      });
+    } catch (err) {
+      if (state.asrJobId !== jobId) return;
+      state.asrRunning = false;
+      state.asrJobId = '';
+      state.asrProgress = '';
+      const errText = '语音转写失败：' + (err && err.message ? err.message : String(err));
+      state.asrError = errText;
+      updateAsrUi();
+      setSubStatus(errText, true);
+    }
+  }
+
+  async function finishAsr(rawCues) {
+    const cues = sanitizeAsrCues(rawCues);
+    state.asrRunning = false;
+    state.asrJobId = '';
+    state.asrProgress = '';
+    state.asrError = '';
+    updateAsrUi();
+    if (!cues.length) {
+      state.asrError = '语音转写没有识别到有效内容（可能是纯音乐或无人声）';
+      setSubStatus(state.asrError, true);
+      return;
+    }
+    state.asrCues = cues;
+    const obj = {};
+    obj[asrKey()] = cues;
+    storageSet(obj).then(function (ok) {
+      if (!ok) showToast('语音转写字幕缓存失败（扩展存储不可用）', true);
+    });
+
+    let idx = -1;
+    for (let i = 0; i < state.tracks.length; i++) {
+      if (state.tracks[i] && state.tracks[i].asr) { idx = i; break; }
+    }
+    if (idx < 0) {
+      state.tracks.push({ lan: 'asr', lan_doc: '语音转写（自动生成）', subtitle_url: '', asr: true });
+      idx = state.tracks.length - 1;
+    }
+    state.trackIndex = idx;
+    state.cues = cues.slice();
+    state.activeIndex = -1;
+    state.query = '';
+    subSearchEl.value = '';
+    renderTrackSelect();
+    renderSubList();
+    setSubStatus('已生成语音转写字幕（' + cues.length + ' 句），已自动缓存；可导出或直接生成笔记', false);
+    showToast('语音转写完成：共 ' + cues.length + ' 句');
+  }
+
+  function handleAsrEvent(msg) {
+    if (!msg || msg.type !== 'asrEvent') return;
+    if (!state.asrJobId || msg.jobId !== state.asrJobId) return;
+    if (msg.kind === 'progress') {
+      state.asrProgress = msg.text || '转写中…';
+      setSubStatus(state.asrProgress);
+      updateAsrUi();
+    } else if (msg.kind === 'done') {
+      finishAsr(msg.cues || []);
+    } else if (msg.kind === 'error') {
+      state.asrRunning = false;
+      state.asrJobId = '';
+      state.asrProgress = '';
+      const errText = '语音转写失败：' + (msg.error || '未知错误');
+      state.asrError = errText;
+      updateAsrUi();
+      setSubStatus(errText, true);
+      showToast('语音转写失败，详情见字幕栏提示', true);
+    }
+  }
+
+  /* ============================================================
+   * 用户截图：截当前帧、备注、本地持久化
+   * ============================================================ */
+  function shotsKey() {
+    return 'shots_' + (state.bvid || 'na') + '_' + (state.cid || 0);
+  }
+
+  function sanitizeShots(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(function (s) {
+      return s && typeof s === 'object' && typeof s.id === 'string' && typeof s.dataUrl === 'string' &&
+        s.dataUrl.indexOf('data:image/') === 0 && isFinite(Number(s.t));
+    }).map(function (s) {
+      const t = Number(s.t) || 0;
+      return {
+        id: s.id,
+        t: t,
+        label: s.label || fmtClock(t),
+        dataUrl: s.dataUrl,
+        caption: typeof s.caption === 'string' ? s.caption : '',
+        include: s.include !== false,
+        createdAt: s.createdAt || '',
+      };
+    }).sort(function (a, b) { return a.t - b.t; });
+  }
+
+  function findShot(id) {
+    for (let i = 0; i < state.shots.length; i++) {
+      if (state.shots[i].id === id) return state.shots[i];
+    }
+    return null;
+  }
+
+  async function persistShots() {
+    if (!state.bvid || !state.cid) return;
+    const key = shotsKey();
+    const obj = {};
+    obj[key] = state.shots.map(function (s) {
+      return {
+        id: s.id, t: s.t, label: s.label, dataUrl: s.dataUrl,
+        caption: s.caption || '', include: s.include !== false, createdAt: s.createdAt || '',
+      };
+    });
+    const ok = await storageSet(obj);
+    if (!ok) showToast('截图保存失败：浏览器扩展存储不可用或空间不足', true);
+  }
+
+  function showToast(text, isErr) {
+    if (!toastEl) return;
+    toastEl.textContent = text || '';
+    toastEl.classList.toggle('err', !!isErr);
+    toastEl.classList.toggle('hidden', !text);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      toastTimer = null;
+      toastEl.classList.add('hidden');
+    }, 2400);
+  }
+
+  function getVideoFrameCanvas(maxWidth) {
+    const v = getVideo();
+    if (!v || !v.videoWidth || !v.videoHeight) throw new Error('没有找到可用的视频画面');
+    const vw = v.videoWidth, vh = v.videoHeight;
+    const scale = Math.min(1, (maxWidth || 960) / vw);
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(vw * scale));
+    c.height = Math.max(1, Math.round(vh * scale));
+    const ctx = c.getContext('2d');
+    if (!ctx) throw new Error('浏览器不支持 2D 画布');
+    ctx.drawImage(v, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  async function captureShot() {
+    if (!state.bvid) {
+      showToast('还没有识别到视频，稍等一下再试', true);
+      return;
+    }
+    const v = getVideo();
+    if (!v) {
+      showToast('未找到播放器，请刷新页面重试', true);
+      return;
+    }
+    const t = Math.max(0, Number(v.currentTime) || 0);
+    let dataUrl = '';
+    try {
+      const c = getVideoFrameCanvas(960);
+      dataUrl = c.toDataURL('image/jpeg', 0.8);
+      if (!/^data:image\//.test(dataUrl) || dataUrl.length < 200) throw new Error('画面为空');
+    } catch (err) {
+      showToast('截帧失败：当前画面不可读取（可能是 DRM / 付费内容）', true);
+      return;
+    }
+    if (state.shots.length >= 30) {
+      showToast('截图已达 30 张上限，请先删除一些再截', true);
+      return;
+    }
+    const shot = {
+      id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      t: Math.round(t * 10) / 10,
+      label: fmtClock(t),
+      dataUrl: dataUrl,
+      caption: '',
+      include: true,
+      createdAt: new Date().toISOString(),
+    };
+    state.shots.push(shot);
+    state.shots.sort(function (a, b) { return a.t - b.t; });
+    refreshShotsViews();
+    if (state.notes) renderNotesContent();
+    await persistShots();
+    showToast('已截屏 ' + shot.label + '，可在「截图」里写备注');
+  }
+
+  function getShotCueMap() {
+    const map = {};
+    if (!state.cues.length) return map;
+    state.shots.forEach(function (s) {
+      const i = findCueIndexAt(s.t);
+      if (i >= 0) {
+        if (!map[i]) map[i] = [];
+        map[i].push(s);
+      }
+    });
+    return map;
+  }
+
+  function decorateCueShots() {
+    if (!cueEls.length) return;
+    const map = getShotCueMap();
+    for (let i = 0; i < cueEls.length; i++) {
+      const el = cueEls[i];
+      if (!el) continue;
+      const old = el.querySelector('.cue-shots');
+      if (old) old.remove();
+      const arr = map[i];
+      if (!arr || !arr.length) continue;
+      const box = document.createElement('span');
+      box.className = 'cue-shots';
+      arr.slice(0, 3).forEach(function (s) {
+        const img = document.createElement('img');
+        img.className = 'cue-shot-thumb';
+        img.src = s.dataUrl;
+        img.alt = '';
+        img.dataset.shotId = s.id;
+        img.title = '截图 ' + s.label + (s.caption ? ' · ' + s.caption : '');
+        box.appendChild(img);
+      });
+      if (arr.length > 3) {
+        const more = document.createElement('span');
+        more.className = 'cue-shot-more';
+        more.textContent = '+' + (arr.length - 3);
+        box.appendChild(more);
+      }
+      el.appendChild(box);
+    }
+  }
+
+  function renderShots() {
+    shotListEl.innerHTML = '';
+    if (!state.shots.length) {
+      const ph = document.createElement('div');
+      ph.className = 'empty';
+      ph.textContent = '还没有截图。\n\n播放到想记住的画面时，点上方「截当前帧」或按 Alt+S（全屏也可以），截图会挂到当前时间点，之后可以写备注、生成带截图的笔记。';
+      ph.style.whiteSpace = 'pre-line';
+      shotListEl.appendChild(ph);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    state.shots.forEach(function (s) {
+      const card = document.createElement('div');
+      card.className = 'shot-card';
+      card.dataset.id = s.id;
+
+      const thumb = document.createElement('img');
+      thumb.className = 'shot-thumb';
+      thumb.src = s.dataUrl;
+      thumb.alt = '截图 ' + s.label;
+      thumb.title = '点击跳到 ' + s.label;
+
+      const body = document.createElement('div');
+      body.className = 'shot-body';
+
+      const head = document.createElement('div');
+      head.className = 'shot-head';
+
+      const time = document.createElement('span');
+      time.className = 'tm shot-time';
+      time.dataset.t = String(s.t);
+      time.title = '点击跳到 ' + s.label;
+      time.textContent = '[' + s.label + ']';
+
+      const incLabel = document.createElement('label');
+      incLabel.className = 'shot-inc';
+      const inc = document.createElement('input');
+      inc.type = 'checkbox';
+      inc.className = 'shot-inc-chk';
+      inc.checked = s.include !== false;
+      incLabel.appendChild(inc);
+      incLabel.appendChild(document.createTextNode('写入笔记'));
+
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'shot-del';
+      del.textContent = '删除';
+
+      head.appendChild(time);
+      head.appendChild(incLabel);
+      head.appendChild(del);
+
+      const cap = document.createElement('textarea');
+      cap.className = 'shot-caption';
+      cap.placeholder = '加一句备注：这一帧在演示什么…';
+      cap.value = s.caption || '';
+
+      body.appendChild(head);
+      body.appendChild(cap);
+      card.appendChild(thumb);
+      card.appendChild(body);
+      frag.appendChild(card);
+    });
+    shotListEl.appendChild(frag);
+  }
+
+  function refreshShotsViews() {
+    const n = state.shots.length;
+    tabShotsBtn.textContent = n ? '截图 (' + n + ')' : '截图';
+    renderShots();
+    decorateCueShots();
+    updatePlainBtn();
+  }
+
+  async function deleteShot(id) {
+    const i = state.shots.findIndex(function (s) { return s.id === id; });
+    if (i < 0) return;
+    state.shots.splice(i, 1);
+    delete state.shotDescMap[id];
+    refreshShotsViews();
+    if (state.notes) renderNotesContent();
+    await persistShots();
+  }
+
+  async function clearShots() {
+    if (!state.shots.length) return;
+    if (!window.confirm('清空当前视频的全部截图？此操作不可撤销。')) return;
+    state.shots = [];
+    state.shotDescMap = {};
+    refreshShotsViews();
+    if (state.notes) renderNotesContent();
+    await persistShots();
+    showToast('已清空截图');
+  }
+
+  /* ============================================================
+   * 导出
+   * ============================================================ */
+  function downloadText(filename, text, mime) {
+    const blob = new Blob([text], { type: (mime || 'text/plain') + ';charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      try { a.remove(); } catch (e) { /* ignore */ }
+      URL.revokeObjectURL(url);
+    }, 1500);
+  }
+
+  function baseFilename() {
+    const part = state.page > 1 && state.part ? '_' + state.part : '';
+    const p = state.page > 1 ? '_P' + state.page : '';
+    return safeName(state.title) + (part ? part.replace(/[\\/:*?"<>|\s]+/g, '_') : '') + p;
+  }
+
+  function buildExportText(fmt) {
+    const cues = state.cues;
+    const title = state.title || 'bilibili';
+    const link = location.href.split('#')[0];
+    if (fmt === 'srt') {
+      return cues.map(function (c, i) {
+        return (i + 1) + '\n' + srtTime(c.from) + ' --> ' + srtTime(c.to) + '\n' + c.content + '\n';
+      }).join('\n');
+    }
+    if (fmt === 'vtt') {
+      return 'WEBVTT\n\n' + cues.map(function (c) {
+        return vttTime(c.from) + ' --> ' + vttTime(c.to) + '\n' + c.content + '\n';
+      }).join('\n');
+    }
+    if (fmt === 'txt') {
+      return cues.map(function (c) { return c.content; }).join('\n');
+    }
+    if (fmt === 'md') {
+      return '# ' + title + '\n\n> 来源：' + link + '\n\n' +
+        cues.map(function (c) { return '- [' + fmtClock(c.from) + '] ' + c.content; }).join('\n') + '\n';
+    }
+    if (fmt === 'json') {
+      return JSON.stringify({
+        title: title,
+        bvid: state.bvid,
+        cid: state.cid,
+        page: state.page,
+        source: link,
+        exportedAt: new Date().toISOString(),
+        cues: cues,
+      }, null, 2);
+    }
+    return '';
+  }
+
+  function exportSubs(fmt) {
+    if (!state.cues.length) return;
+    const map = { srt: 'srt', vtt: 'vtt', txt: 'txt', md: 'md', json: 'json' };
+    const mime = fmt === 'json' ? 'application/json' : (fmt === 'md' ? 'text/markdown' : 'text/plain');
+    const name = baseFilename() + '_字幕.' + (map[fmt] || 'txt');
+    downloadText(name, buildExportText(fmt), mime);
+    flashSubStatus('已导出 ' + name);
+  }
+
+  async function copyPlain(text, okMsg) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        flashSubStatus(okMsg || '已复制到剪贴板');
+        return;
+      }
+    } catch (e) { /* fallthrough */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      flashSubStatus(ok ? (okMsg || '已复制到剪贴板') : '复制失败，请手动复制', !ok);
+    } catch (e) {
+      flashSubStatus('复制失败，请手动复制', true);
+    }
+  }
+
+  /* ============================================================
+   * Markdown 渲染 + 时间戳可点击
+   * ============================================================ */
+  function shotInfoHtml(info, isBlock) {
+    if (!info) return '';
+    const tag = isBlock ? 'figure' : 'span';
+    const cls = isBlock ? 'shot' : 'shot-fig';
+    return '<' + tag + ' class="' + cls + '" data-shot="' + esc(info.id) + '" data-t="' + esc(String(info.t)) + '">' +
+      '<img class="shot-img" src="' + esc(info.dataUrl) + '" alt="截图 ' + esc(info.label) + '">' +
+      '<span class="shot-cap">[' + esc(info.label) + '] ' + esc(info.desc) + '</span>' +
+      '</' + tag + '>';
+  }
+
+  // lookup(id) -> { id, t, label, dataUrl, desc } | null，用于把 ![..](shot:id) 渲染成截图
+  function inlineMd(s, lookup) {
+    const shots = [];
+    let t = String(s).replace(/!\[([^\]]*)\]\(shot:([A-Za-z0-9_-]+)\)/g, function (_m, _alt, id) {
+      const info = lookup ? lookup(id) : null;
+      if (!info) return '';
+      shots.push(info);
+      return '\u0001SHOT' + (shots.length - 1) + '\u0001';
+    });
+    t = esc(t);
+    t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+    t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    t = t.replace(/\u0001SHOT(\d+)\u0001/g, function (_m, idx) {
+      return shotInfoHtml(shots[Number(idx)], false);
+    });
+    return t;
+  }
+
+  function isTableLine(l) {
+    if (/^\s*\|.*\|\s*$/.test(l)) return true;
+    return (l.match(/\|/g) || []).length >= 2;
+  }
+
+  function isShotBlockLine(l) {
+    return /^\s*!\[[^\]]*\]\(shot:[A-Za-z0-9_-]+\)\s*$/.test(l);
+  }
+
+  function isBlockStart(l) {
+    return /^(#{1,4})\s+/.test(l) || /^```/.test(l) || isTableLine(l) || isShotBlockLine(l) ||
+      /^\s*[-*+]\s+/.test(l) || /^\s*\d+[.、)]\s+/.test(l) || /^\s*>\s?/.test(l) ||
+      /^\s*(---|\*\*\*|___)\s*$/.test(l);
+  }
+
+  function parseTableRow(r) {
+    let s = String(r).trim();
+    if (s.charAt(0) === '|') s = s.slice(1);
+    if (s.charAt(s.length - 1) === '|') s = s.slice(0, -1);
+    return s.split('|').map(function (c) { return c.trim(); });
+  }
+
+  function renderMarkdown(md, lookup) {
+    const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+    let html = '';
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      if (/^```/.test(line)) {
+        let code = '';
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i])) { code += lines[i] + '\n'; i++; }
+        i++;
+        html += '<pre><code>' + esc(code) + '</code></pre>';
+        continue;
+      }
+      if (isShotBlockLine(line)) {
+        const sm = line.match(/\(shot:([A-Za-z0-9_-]+)\)/);
+        const info = sm && lookup ? lookup(sm[1]) : null;
+        if (info) html += shotInfoHtml(info, true);
+        i++;
+        continue;
+      }
+      const h = line.match(/^(#{1,4})\s+(.*)$/);
+      if (h) {
+        const lv = Math.max(2, Math.min(5, h[1].length));
+        html += '<h' + lv + '>' + inlineMd(h[2], lookup) + '</h' + lv + '>';
+        i++;
+        continue;
+      }
+      if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) { html += '<hr>'; i++; continue; }
+      if (isTableLine(line)) {
+        const rows = [];
+        while (i < lines.length && isTableLine(lines[i])) { rows.push(lines[i]); i++; }
+        let start = 0;
+        let header = null;
+        if (rows.length >= 2) {
+          const sep = parseTableRow(rows[1]);
+          if (sep.length && sep.every(function (c) { return /^:?-{2,}:?$/.test(c); })) {
+            header = parseTableRow(rows[0]);
+            start = 2;
+          }
+        }
+        let t = '<div class="tbl-wrap"><table>';
+        if (header) t += '<thead><tr>' + header.map(function (c) { return '<th>' + inlineMd(c, lookup) + '</th>'; }).join('') + '</tr></thead>';
+        t += '<tbody>';
+        for (let r = start; r < rows.length; r++) {
+          t += '<tr>' + parseTableRow(rows[r]).map(function (c) { return '<td>' + inlineMd(c, lookup) + '</td>'; }).join('') + '</tr>';
+        }
+        t += '</tbody></table></div>';
+        html += t;
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        let items = '';
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          items += '<li>' + inlineMd(lines[i].replace(/^\s*[-*+]\s+/, ''), lookup) + '</li>';
+          i++;
+        }
+        html += '<ul>' + items + '</ul>';
+        continue;
+      }
+      if (/^\s*\d+[.、)]\s+/.test(line)) {
+        let items = '';
+        while (i < lines.length && /^\s*\d+[.、)]\s+/.test(lines[i])) {
+          items += '<li>' + inlineMd(lines[i].replace(/^\s*\d+[.、)]\s+/, ''), lookup) + '</li>';
+          i++;
+        }
+        html += '<ol>' + items + '</ol>';
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        const q = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          q.push(inlineMd(lines[i].replace(/^\s*>\s?/, ''), lookup));
+          i++;
+        }
+        html += '<blockquote>' + q.join('<br>') + '</blockquote>';
+        continue;
+      }
+      const para = [];
+      while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+        para.push(inlineMd(lines[i], lookup));
+        i++;
+      }
+      html += '<p>' + para.join('<br>') + '</p>';
+    }
+    return html;
+  }
+
+  function linkifyTimes(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(function (node) {
+      const parent = node.parentNode;
+      if (!parent || /^(CODE|PRE|A|SCRIPT|STYLE)$/.test(parent.tagName || '')) return;
+      const text = node.nodeValue || '';
+      const re = /\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?/g;
+      if (!re.test(text)) return;
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      let m;
+      while ((m = re.exec(text))) {
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const span = document.createElement('span');
+        span.className = 'tm';
+        span.dataset.t = String(parseTime(m[1]));
+        span.title = '点击跳转到 ' + fmtClock(parseTime(m[1]));
+        span.textContent = m[0];
+        frag.appendChild(span);
+        last = m.index + m[0].length;
+      }
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      parent.replaceChild(frag, node);
+    });
+  }
+
+  /* ============================================================
+   * 带截图的笔记：查找表、Markdown 图片替换、HTML 导出
+   * ============================================================ */
+  function makeShotLookup(descMap) {
+    const map = descMap || {};
+    return function (id) {
+      const shot = findShot(id);
+      if (!shot) return null;
+      const desc = map[id] || String(shot.caption || '').trim() || '用户截图';
+      return { id: shot.id, t: shot.t, label: shot.label, dataUrl: shot.dataUrl, desc: desc };
+    };
+  }
+
+  function mdWithEmbeddedImages(md, lookup) {
+    return String(md || '').replace(/!\[([^\]]*)\]\(shot:([A-Za-z0-9_-]+)\)/g, function (_m, alt, id) {
+      const info = lookup ? lookup(id) : null;
+      if (!info) return '';
+      const caption = String(info.desc || alt || '截图').replace(/[\[\]\r\n]/g, ' ').trim() || '截图';
+      return '![' + caption + '](' + info.dataUrl + ')';
+    });
+  }
+
+  function mdForCopy(md, lookup) {
+    return String(md || '').replace(/!\[([^\]]*)\]\(shot:([A-Za-z0-9_-]+)\)/g, function (_m, _alt, id) {
+      const info = lookup ? lookup(id) : null;
+      if (!info) return '';
+      return '> [截图 ' + info.label + '] ' + info.desc;
+    });
+  }
+
+  const EXPORT_CSS = [
+    '*{box-sizing:border-box}',
+    'body{margin:0;background:#f6f7f8;color:#18191c;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;line-height:1.75}',
+    '.page{max-width:860px;margin:0 auto;padding:32px 22px 60px;background:#fff;min-height:100vh;box-shadow:0 0 24px rgba(0,0,0,.05)}',
+    '.hd2 h1{margin:0 0 8px;font-size:24px;line-height:1.35}',
+    '.meta{margin:0 0 20px;font-size:12px;color:#61666d;word-break:break-all}',
+    '.meta a{color:#00aeec;text-decoration:none}',
+    '.md h2{margin:26px 0 10px;padding-bottom:6px;border-bottom:1px solid #eef0f2;font-size:19px}',
+    '.md h3{margin:20px 0 8px;font-size:16px;color:#0b7fb0}',
+    '.md h4,.md h5{margin:14px 0 6px;font-size:15px}',
+    '.md p{margin:8px 0}',
+    '.md ul,.md ol{margin:6px 0 10px;padding-left:22px}',
+    '.md li{margin:4px 0}',
+    '.md code{padding:1px 5px;border-radius:4px;background:#f1f2f3;font-family:Consolas,Menlo,monospace;font-size:13px}',
+    '.md pre{padding:12px;border-radius:8px;background:#f6f7f8;overflow:auto}',
+    '.md pre code{background:none;padding:0}',
+    '.md blockquote{margin:10px 0;padding:8px 12px;border-left:3px solid #00aeec;background:#f7fbfd;color:#444}',
+    '.md table{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}',
+    '.md th,.md td{border:1px solid #e3e5e7;padding:6px 8px;text-align:left;vertical-align:top}',
+    '.md th{background:#f6f7f8;font-weight:600}',
+    '.tbl-wrap{overflow-x:auto;margin:10px 0}',
+    '.tm{color:#00aeec;text-decoration:none;border-bottom:1px dashed #99d9f2}',
+    '.shot-link{display:block;text-decoration:none;color:inherit}',
+    '.shot-fig,figure.shot{display:block;margin:10px 0}',
+    '.shot-img{display:block;max-width:100%;border-radius:8px;border:1px solid #e3e5e7;background:#f6f7f8}',
+    '.shot-link:hover .shot-img{border-color:#00aeec}',
+    '.shot-cap{display:block;margin-top:5px;font-size:12px;line-height:1.5;color:#61666d}',
+    '.foot{margin-top:32px;padding-top:12px;border-top:1px solid #eef0f2;font-size:12px;color:#9499a0}',
+    '@media print{body{background:#fff}.page{box-shadow:none;padding:0}}',
+  ].join('\n');
+
+  function jumpUrlFor(sourceUrl, sec) {
+    try {
+      const u = new URL(sourceUrl);
+      u.searchParams.set('t', String(Math.max(0, Math.floor(Number(sec) || 0))));
+      return u.toString();
+    } catch (e) {
+      return sourceUrl + (sourceUrl.indexOf('?') >= 0 ? '&' : '?') + 't=' + Math.max(0, Math.floor(Number(sec) || 0));
+    }
+  }
+
+  function buildNotesHtml(md, lookup, title) {
+    const sourceUrl = location.href.split('#')[0];
+    const box = document.createElement('div');
+    box.innerHTML = renderMarkdown(md, lookup);
+    linkifyTimes(box);
+
+    // 时间戳 → 原视频对应秒数的链接（截图整体已经是链接，跳过内部，避免嵌套 <a>）
+    Array.prototype.slice.call(box.querySelectorAll('.tm')).forEach(function (el) {
+      if (el.closest('figure.shot, span.shot-fig')) return;
+      const a = document.createElement('a');
+      a.className = 'tm';
+      a.href = jumpUrlFor(sourceUrl, el.dataset.t);
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = el.textContent;
+      el.parentNode.replaceChild(a, el);
+    });
+
+    // 截图 → 包一层链接，点击在原视频对应时间打开
+    Array.prototype.slice.call(box.querySelectorAll('figure.shot, span.shot-fig')).forEach(function (el) {
+      if (el.closest('a')) return;
+      const a = document.createElement('a');
+      a.className = 'shot-link';
+      a.href = jumpUrlFor(sourceUrl, el.dataset.t);
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.title = '在原视频中打开这个时间点';
+      el.parentNode.insertBefore(a, el);
+      a.appendChild(el);
+    });
+
+    return '<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1">\n' +
+      '<title>' + esc(title) + ' · 视频笔记</title>\n' +
+      '<style>\n' + EXPORT_CSS + '\n</style>\n</head>\n<body>\n<main class="page">\n' +
+      '<header class="hd2"><h1>' + esc(title) + '</h1>' +
+      '<p class="meta">来源：<a href="' + esc(sourceUrl) + '" target="_blank" rel="noopener">' + esc(sourceUrl) + '</a><br>' +
+      '生成时间：' + esc(new Date().toLocaleString()) + ' · 由「B站字幕笔记」扩展导出</p></header>\n' +
+      '<article class="md">\n' + box.innerHTML + '\n</article>\n' +
+      '<footer class="foot">提示：点击时间戳或截图，可在原视频中打开对应时间点。</footer>\n' +
+      '</main>\n</body>\n</html>\n';
+  }
+
+  function buildPlainNoteMd() {
+    const link = location.href.split('#')[0];
+    let md = '> 来源：' + link + '\n';
+    if (state.duration) md += '> 时长：' + fmtClock(state.duration) + '\n';
+    md += '\n';
+    if (state.shots.length) {
+      md += '## 截图笔记\n\n';
+      state.shots.slice().sort(function (a, b) { return a.t - b.t; }).forEach(function (s) {
+        md += '![截图](shot:' + s.id + ')\n\n';
+        const i = state.cues.length ? findCueIndexAt(s.t) : -1;
+        if (i >= 0) md += '- [' + fmtClock(state.cues[i].from) + '] ' + state.cues[i].content + '\n\n';
+      });
+    }
+    if (state.cues.length) {
+      md += '## 全部字幕\n\n' + state.cues.map(function (c) {
+        return '- [' + fmtClock(c.from) + '] ' + c.content;
+      }).join('\n') + '\n';
+    }
+    return md.trim();
+  }
+
+  function downloadNotesHtml(md, lookup, kind) {
+    const title = state.title || 'bilibili';
+    const html = buildNotesHtml(md, lookup, title);
+    const name = baseFilename() + '_' + (kind || '图文笔记') + '.html';
+    downloadText(name, html, 'text/html');
+    setNoteStatus('已下载 ' + name);
+  }
+
+  function updatePlainBtn() {
+    if (!plainHtmlBtn) return;
+    plainHtmlBtn.disabled = !(state.cues.length || state.shots.length);
+  }
+
+  /* ============================================================
+   * AI 笔记
+   * ============================================================ */
+  function setNoteStatus(text, isErr) {
+    noteStatusEl.textContent = text || '';
+    noteStatusEl.classList.toggle('err', !!isErr);
+  }
+
+  function setCfgStatus(text, isErr) {
+    cfgStatusEl.textContent = text || '';
+    cfgStatusEl.classList.toggle('err', !!isErr);
+    cfgStatusEl.title = text || '';
+  }
+
+  function renderNotesPlaceholder() {
+    notesResultEl.innerHTML = '<div class="empty">边看边点「截当前帧」收集画面，再在「AI 设置」里填好接口地址、API Key 和模型，点击「生成笔记」。<br>会把字幕整理成带时间戳的笔记，并把你的截图插到对应位置；不配 AI 也可以点下方「图文稿 HTML」。</div>';
+  }
+
+  function setNotesButtons() {
+    copyMdBtn.disabled = !state.notes;
+    dlMdBtn.disabled = !state.notes;
+    dlHtmlBtn.disabled = !state.notes;
+    updatePlainBtn();
+  }
+
+  function renderNotesContent() {
+    if (!state.notes) { renderNotesPlaceholder(); setNotesButtons(); return; }
+    notesResultEl.innerHTML = renderMarkdown(state.notes, makeShotLookup(state.shotDescMap));
+    linkifyTimes(notesResultEl);
+    setNotesButtons();
+  }
+
+  function readCfgFromForm() {
+    return {
+      baseUrl: cfgBaseEl.value.trim(),
+      apiKey: cfgKeyEl.value.trim(),
+      model: cfgModelEl.value.trim(),
+      style: cfgStyleEl.value,
+      customPrompt: cfgPromptEl.value,
+      useShots: !!cfgUseShotsEl.checked,
+      noUploadShots: !!cfgNoUploadEl.checked,
+      visionBaseUrl: cfgVBaseEl.value.trim(),
+      visionApiKey: cfgVKeyEl.value.trim(),
+      visionModel: cfgVModelEl.value.trim(),
+      asrType: cfgAsrTypeEl.value === 'deepseek' ? 'deepseek' : 'whisper',
+      asrBaseUrl: cfgAsrBaseEl.value.trim(),
+      asrApiKey: cfgAsrKeyEl.value.trim(),
+      asrModel: cfgAsrModelEl.value.trim(),
+      asrLang: cfgAsrLangEl.value || 'zh',
+    };
+  }
+
+  function applyCfgToForm(cfg) {
+    cfgBaseEl.value = cfg.baseUrl || '';
+    cfgKeyEl.value = cfg.apiKey || '';
+    cfgModelEl.value = cfg.model || '';
+    cfgStyleEl.value = STYLE_INSTRUCTIONS.hasOwnProperty(cfg.style) ? cfg.style : 'outline';
+    cfgPromptEl.value = cfg.customPrompt || '';
+    customWrapEl.style.display = cfgStyleEl.value === 'custom' ? '' : 'none';
+    cfgUseShotsEl.checked = cfg.useShots !== false;
+    cfgNoUploadEl.checked = !!cfg.noUploadShots;
+    cfgVModelEl.value = cfg.visionModel || '';
+    cfgVBaseEl.value = cfg.visionBaseUrl || '';
+    cfgVKeyEl.value = cfg.visionApiKey || '';
+    vFieldsWrapEl.style.display = cfgVModelEl.value.trim() ? '' : 'none';
+    cfgAsrTypeEl.value = cfg.asrType === 'deepseek' ? 'deepseek' : 'whisper';
+    cfgAsrBaseEl.value = cfg.asrBaseUrl || '';
+    cfgAsrKeyEl.value = cfg.asrApiKey || '';
+    cfgAsrModelEl.value = cfg.asrModel || '';
+    cfgAsrLangEl.value = cfg.asrLang === 'en' || cfg.asrLang === 'auto' ? cfg.asrLang : 'zh';
+    syncAsrTypeUi();
+  }
+
+  function syncAsrTypeUi() {
+    const isDs = cfgAsrTypeEl && cfgAsrTypeEl.value === 'deepseek';
+    if (asrModelFldEl) asrModelFldEl.style.display = isDs ? 'none' : '';
+    if (asrLangFldEl) asrLangFldEl.style.display = isDs ? 'none' : '';
+    if (cfgAsrBaseEl) cfgAsrBaseEl.placeholder = isDs ? 'https://api.deepseek.com' : 'https://api.groq.com/openai/v1';
+    if (cfgAsrKeyEl) cfgAsrKeyEl.placeholder = isDs ? 'DeepSeek API Key（sk-...）' : 'gsk_... / sk-...';
+  }
+
+  function validateCfg(cfg) {
+    if (!cfg.baseUrl) return '请填写接口地址 Base URL';
+    if (!/^https?:\/\//i.test(cfg.baseUrl)) return '接口地址需以 http:// 或 https:// 开头';
+    if (!cfg.model) return '请填写模型名';
+    return '';
+  }
+
+  function validateAsrCfg(cfg) {
+    if (!cfg.asrBaseUrl) return '请先在「AI 笔记 → 语音转写设置」里填写转写接口地址（Whisper 如 https://api.groq.com/openai/v1；DeepSeek 填 https://api.deepseek.com）';
+    if (!/^https?:\/\//i.test(cfg.asrBaseUrl)) return '转写接口地址需以 http:// 或 https:// 开头';
+    if (cfg.asrType === 'deepseek') {
+      if (!cfg.asrApiKey) return 'DeepSeek 语音识别需要填写 API Key（在「AI 笔记 → 语音转写设置」里）';
+      return '';
+    }
+    if (!cfg.asrModel) return '请先在「AI 笔记 → 语音转写设置」里填写转写模型（如 whisper-large-v3-turbo）';
+    return '';
+  }
+
+  function hasVisionCfg(cfg) {
+    return !!(cfg && cfg.visionModel && cfg.visionModel.trim() && !cfg.noUploadShots);
+  }
+
+  function visionCfgOf(cfg) {
+    return {
+      baseUrl: (cfg.visionBaseUrl || '').trim() || cfg.baseUrl,
+      apiKey: (cfg.visionApiKey || '').trim() || cfg.apiKey,
+      model: (cfg.visionModel || '').trim(),
+    };
+  }
+
+  function chatEndpoint(baseUrl) {
+    let base = String(baseUrl || '').trim().replace(/\/+$/, '');
+    if (!/\/chat\/completions$/i.test(base)) base += '/chat/completions';
+    return base;
+  }
+
+  async function callChat(cfg, messages, timeout) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
+    const r = await httpRequest({
+      method: 'POST',
+      url: chatEndpoint(cfg.baseUrl),
+      headers: headers,
+      data: JSON.stringify({ model: cfg.model, messages: messages, stream: false }),
+      timeout: timeout || 300000,
+    });
+    let j = null;
+    try { j = JSON.parse(r.text); } catch (e) { /* ignore */ }
+    if (r.status < 200 || r.status >= 300) {
+      let msg = '';
+      if (j && j.error) msg = typeof j.error === 'string' ? j.error : (j.error.message || JSON.stringify(j.error));
+      if (!msg && j && j.message) msg = j.message;
+      if (!msg) msg = (r.text || '').slice(0, 200) || ('HTTP ' + r.status);
+      throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+    }
+    if (!j) throw new Error('接口返回不是 JSON：' + (r.text || '').slice(0, 120));
+    const choice = j.choices && j.choices[0];
+    let content = '';
+    if (choice) {
+      if (choice.message && choice.message.content) content = choice.message.content;
+      else if (choice.text) content = choice.text;
+    }
+    if (Array.isArray(content)) {
+      content = content.map(function (p) { return (p && p.text) || ''; }).join('');
+    }
+    if (!content || !String(content).trim()) {
+      const em = j.error ? (j.error.message || '接口返回错误') : '接口没有返回内容';
+      throw new Error(em);
+    }
+    return String(content).trim();
+  }
+
+  function buildTranscript(cues) {
+    return cues.map(function (c) { return '[' + fmtClock(c.from) + '] ' + c.content; }).join('\n');
+  }
+
+  function splitTranscript(cues, maxChars) {
+    const chunks = [];
+    let cur = [];
+    let len = 0;
+    cues.forEach(function (c) {
+      const line = '[' + fmtClock(c.from) + '] ' + c.content;
+      if (len + line.length > maxChars && cur.length) {
+        chunks.push(cur);
+        cur = [];
+        len = 0;
+      }
+      cur.push(line);
+      len += line.length + 1;
+    });
+    if (cur.length) chunks.push(cur);
+    return chunks;
+  }
+
+  function buildNotePrompt(style, customPrompt, text, title, isSummary, shotsBlock) {
+    const desc = isSummary ? '字幕摘要（由完整字幕分段压缩而来）' : '字幕文本';
+    let instr;
+    if (style === 'custom') {
+      instr = (customPrompt || '').trim() || STYLE_INSTRUCTIONS.outline;
+    } else {
+      instr = STYLE_INSTRUCTIONS[style] || STYLE_INSTRUCTIONS.outline;
+    }
+    return BASE_RULE + '\n\n视频标题：' + (title || '（未知）') + '\n\n' + instr +
+      (shotsBlock || '') +
+      '\n\n===== ' + desc + ' 开始 =====\n' + text + '\n===== ' + desc + ' 结束 =====';
+  }
+
+  function buildShotsBlock(activeShots, shotDescMap) {
+    if (!activeShots.length) return '';
+    const sorted = activeShots.slice().sort(function (a, b) { return a.t - b.t; });
+    const lines = sorted.map(function (s) {
+      const bits = [];
+      const cap = String(s.caption || '').replace(/\s+/g, ' ').trim();
+      const desc = shotDescMap && shotDescMap[s.id] ? String(shotDescMap[s.id]).replace(/\s+/g, ' ').trim() : '';
+      if (cap) bits.push('用户备注：' + cap);
+      if (desc) bits.push('画面描述：' + desc);
+      if (!bits.length) bits.push('说明：用户手动截取的画面');
+      return 'shot:' + s.id + ' | 时间 [' + s.label + '] | ' + bits.join(' | ');
+    });
+    const sampleId = sorted[0].id;
+    return '\n\n===== 用户截图清单（' + sorted.length + ' 张，必须全部写入笔记） =====\n' +
+      lines.join('\n') +
+      '\n===== 截图清单结束 =====\n' +
+      '截图使用规则：\n' +
+      '1. 在笔记中与每张截图时间点最相关的位置，原样插入图片占位符：![简短说明](shot:ID)，ID 必须与清单中的完全一致（如 shot:' + sampleId + '），每张恰好插入一次。\n' +
+      '2. 优先放在对应章节的要点或时间轴对应行下方；若时间点对应内容不明显，放在时间最接近的段落之后。\n' +
+      '3. 不要自己编写图片说明来代替占位符（图注由程序根据清单自动生成），也不要臆造截图里没有的内容。\n' +
+      '4. 如果输出的是 Markdown 表格，占位符单独放在表格外的一行，不要放进表格单元格。';
+  }
+
+  // 用视觉模型给没有备注的截图生成一句画面描述
+  async function describeShot(cfg, shot) {
+    const vc = visionCfgOf(cfg);
+    if (!vc.model || !vc.baseUrl) return '';
+    const messages = [{
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: '这是从一段视频的 ' + shot.label + ' 处截取的画面。请用一句中文（不超过 60 字）客观描述画面里展示的内容，例如界面、代码、图表、PPT、实物或人物动作，便于写进笔记。只输出这句描述，不要解释。',
+        },
+        { type: 'image_url', image_url: { url: shot.dataUrl } },
+      ],
+    }];
+    const r = await callChat(vc, messages, 120000);
+    return String(r || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  }
+
+  async function describeAll(cfg, shots, onProgress, isStale) {
+    const result = {};
+    let next = 0, done = 0;
+    async function worker() {
+      while (next < shots.length) {
+        if (isStale && isStale()) return;
+        const s = shots[next++];
+        try {
+          const d = await describeShot(cfg, s);
+          if (d) result[s.id] = d;
+        } catch (e) { /* 单张失败就用备注或默认图注 */ }
+        done++;
+        if (onProgress) onProgress(done, shots.length);
+      }
+    }
+    await Promise.all([worker(), worker()]);
+    return result;
+  }
+
+  function updateGenUI(loading) {
+    genBtn.disabled = !!loading;
+    genBtn.textContent = loading ? '生成中…' : '生成笔记';
+  }
+
+  async function generateNotes() {
+    if (state.notesLoading) return;
+    const cfg = readCfgFromForm();
+    state.cfg = cfg;
+    // 没有字幕时先引导去语音转写（优先于 AI 配置校验）
+    if (!state.cues.length) {
+      guideToAsrFromNotes();
+      return;
+    }
+    saveCfg(cfg);
+    const bad = validateCfg(cfg);
+    if (bad) { setNoteStatus(bad, true); cfgBaseEl.focus(); return; }
+    const genKey = state.hrefKey;
+    const genToken = ++notesGenToken;
+    const isStale = function () { return genToken !== notesGenToken || state.hrefKey !== genKey; };
+    state.notesLoading = true;
+    state.notes = '';
+    state.shotDescMap = {};
+    setNotesButtons();
+    updateGenUI(true);
+    renderNotesPlaceholder();
+    try {
+      const activeShots = cfg.useShots !== false
+        ? state.shots.filter(function (s) { return s.include !== false; })
+        : [];
+      let shotDescMap = {};
+
+      // 1) 没写备注的截图，交给视觉模型生成一句画面描述（可选，未配置则跳过）
+      const needDesc = hasVisionCfg(cfg)
+        ? activeShots.filter(function (s) { return !String(s.caption || '').trim(); })
+        : [];
+      if (needDesc.length) {
+        setNoteStatus('正在让视觉模型读图（0/' + needDesc.length + '）…');
+        const found = await describeAll(cfg, needDesc, function (done, total) {
+          if (!isStale()) setNoteStatus('正在让视觉模型读图（' + done + '/' + total + '）…');
+        }, isStale);
+        if (isStale()) return;
+        shotDescMap = found || {};
+      }
+
+      const shotsBlock = buildShotsBlock(activeShots, shotDescMap);
+      const transcript = buildTranscript(state.cues);
+      let note;
+      if (transcript.length <= 12000) {
+        setNoteStatus(activeShots.length
+          ? ('AI 正在生成图文笔记（含 ' + activeShots.length + ' 张截图，约 20–90 秒）…')
+          : 'AI 正在生成笔记（约 20–90 秒）…');
+        note = await callChat(cfg, [
+          { role: 'system', content: '你是严谨的视频笔记助手，只依据用户提供的字幕整理，不编造。' },
+          { role: 'user', content: buildNotePrompt(cfg.style, cfg.customPrompt, transcript, state.title, false, shotsBlock) },
+        ]);
+        if (isStale()) return;
+      } else {
+        const chunks = splitTranscript(state.cues, 9000);
+        const summaries = [];
+        for (let i = 0; i < chunks.length; i++) {
+          setNoteStatus('长视频分段处理中（' + (i + 1) + '/' + chunks.length + '）…');
+          const s = await callChat(cfg, [
+            { role: 'system', content: '你是视频笔记助手，只依据给定字幕整理，不编造。' },
+            {
+              role: 'user',
+              content: '下面是一个长视频字幕的其中一段（第 ' + (i + 1) + '/' + chunks.length + ' 段），请把它压缩为 5-12 条带时间戳的要点，每条格式为 "- [mm:ss] 要点"，时间必须取自该段字幕里出现的时间戳。只保留实质信息，只输出要点列表，不要其他内容。\n\n' + chunks[i].join('\n'),
+            },
+          ]);
+          if (isStale()) return;
+          summaries.push(s);
+        }
+        setNoteStatus(activeShots.length ? '正在汇总生成带截图的完整笔记…' : '正在汇总生成完整笔记…');
+        note = await callChat(cfg, [
+          { role: 'system', content: '你是严谨的视频笔记助手，只依据提供的字幕摘要整理，不编造。' },
+          { role: 'user', content: buildNotePrompt(cfg.style, cfg.customPrompt, summaries.join('\n\n'), state.title, true, shotsBlock) },
+        ]);
+        if (isStale()) return;
+      }
+      if (!note || !note.trim()) throw new Error('AI 返回了空内容');
+
+      let finalNote = note.trim();
+      if (activeShots.length) {
+        const activeIds = {};
+        activeShots.forEach(function (s) { activeIds[s.id] = true; });
+        // 去掉模型编造或不存在的截图占位符
+        finalNote = finalNote.replace(/!\[[^\]]*\]\(shot:([A-Za-z0-9_-]+)\)/g, function (m, id) {
+          return activeIds[id] ? m : '';
+        });
+        // 模型漏掉的截图，按时间顺序补到文末
+        const missing = activeShots.filter(function (s) {
+          return finalNote.indexOf('(shot:' + s.id + ')') === -1;
+        });
+        if (missing.length) {
+          missing.sort(function (a, b) { return a.t - b.t; });
+          finalNote += '\n\n## 附：截图\n\n' + missing.map(function (s) {
+            return '![截图](shot:' + s.id + ')';
+          }).join('\n\n') + '\n';
+        }
+      }
+      state.shotDescMap = shotDescMap;
+      state.notes = finalNote;
+      renderNotesContent();
+      if (aiBoxEl) aiBoxEl.open = false;
+      setNoteStatus('已生成' + (activeShots.length ? '（含 ' + activeShots.length + ' 张截图）' : '') + ' · ' + new Date().toLocaleTimeString());
+    } catch (err) {
+      if (isStale()) return;
+      setNoteStatus('生成失败：' + (err && err.message ? err.message : String(err)), true);
+      renderNotesPlaceholder();
+    } finally {
+      if (!isStale()) {
+        state.notesLoading = false;
+        updateGenUI(false);
+      }
+    }
+  }
+
+  async function testConnection() {
+    const cfg = readCfgFromForm();
+    const bad = validateCfg(cfg);
+    if (bad) { setCfgStatus(bad, true); return; }
+    cfgTestBtn.disabled = true;
+    setCfgStatus('测试中…');
+    try {
+      const reply = await callChat(cfg, [{ role: 'user', content: '请只回复：OK' }], 60000);
+      setCfgStatus('连接成功：' + reply.slice(0, 30));
+    } catch (err) {
+      setCfgStatus('连接失败：' + (err && err.message ? err.message : String(err)), true);
+    } finally {
+      cfgTestBtn.disabled = false;
+    }
+  }
+
+  /* ============================================================
+   * 面板 / Tab
+   * ============================================================ */
+  function setPanelOpen(open, silent) {
+    panelEl.classList.toggle('hidden', !open);
+    fabEl.classList.toggle('hidden', open);
+    if (!silent) {
+      panelPref = open ? '1' : '0';
+      const obj = {};
+      obj[PANEL_KEY] = panelPref;
+      storageSet(obj);
+    }
+    if (open) {
+      const i = state.activeIndex;
+      if (i >= 0 && cueEls[i] && followChk.checked && state.tab === 'subs') keepVisible(cueEls[i]);
+    }
+  }
+
+  function switchTab(tab) {
+    state.tab = tab === 'notes' ? 'notes' : (tab === 'shots' ? 'shots' : 'subs');
+    tabBtns.forEach(function (b) { b.classList.toggle('active', b.dataset.tab === state.tab); });
+    viewSubsEl.classList.toggle('hidden', state.tab !== 'subs');
+    viewShotsEl.classList.toggle('hidden', state.tab !== 'shots');
+    viewNotesEl.classList.toggle('hidden', state.tab !== 'notes');
+    if (state.tab === 'subs') {
+      const i = state.activeIndex;
+      if (i >= 0 && cueEls[i] && followChk.checked) keepVisible(cueEls[i]);
+    }
+  }
+
+  /* ============================================================
+   * 事件绑定
+   * ============================================================ */
+  fabEl.addEventListener('click', function () { setPanelOpen(true); });
+  closeBtn.addEventListener('click', function () { setPanelOpen(false); });
+
+  tabBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () { switchTab(btn.dataset.tab); });
+  });
+
+  quickShotBtn.addEventListener('click', function () { captureShot(); });
+  if (clearShotsBtn) clearShotsBtn.addEventListener('click', function () { clearShots(); });
+  if (asrBtn) asrBtn.addEventListener('click', function () { startAsr(); });
+
+  trackSelEl.addEventListener('change', function () {
+    const idx = parseInt(trackSelEl.value, 10);
+    if (isFinite(idx)) loadTrack(idx);
+  });
+
+  subSearchEl.addEventListener('input', function () {
+    state.query = subSearchEl.value.trim().toLowerCase();
+    applyFilter();
+  });
+
+  subListEl.addEventListener('click', function (e) {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const cta = target.closest('.asr-cta');
+    if (cta) {
+      if (!cta.disabled) startAsr();
+      return;
+    }
+    const thumb = target.closest('.cue-shot-thumb');
+    if (thumb && thumb.dataset.shotId) {
+      const s = findShot(thumb.dataset.shotId);
+      if (s) { seek(s.t + 0.02); return; }
+    }
+    const el = target.closest('.cue');
+    if (!el) return;
+    const i = parseInt(el.dataset.i, 10);
+    const c = state.cues[i];
+    if (c) seek(c.from + 0.02);
+  });
+
+  shotListEl.addEventListener('input', function (e) {
+    const ta = e.target;
+    if (!ta || !ta.classList || !ta.classList.contains('shot-caption')) return;
+    const card = ta.closest('.shot-card');
+    const shot = card ? findShot(card.dataset.id) : null;
+    if (shot) shot.caption = ta.value;
+  });
+
+  shotListEl.addEventListener('change', function (e) {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const card = t.closest('.shot-card');
+    const shot = card ? findShot(card.dataset.id) : null;
+    if (!shot) return;
+    if (t.classList.contains('shot-inc-chk')) {
+      shot.include = !!t.checked;
+      persistShots();
+      if (state.notes) renderNotesContent();
+    } else if (t.classList.contains('shot-caption')) {
+      shot.caption = t.value;
+      persistShots();
+      if (state.notes) renderNotesContent();
+    }
+  });
+
+  shotListEl.addEventListener('click', function (e) {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const thumb = target.closest('.shot-thumb, .shot-time');
+    if (thumb) {
+      const card = thumb.closest('.shot-card');
+      const shot = card ? findShot(card.dataset.id) : null;
+      if (shot) seek(shot.t + 0.02);
+      return;
+    }
+    const del = target.closest('.shot-del');
+    if (del) {
+      const card = del.closest('.shot-card');
+      if (card) deleteShot(card.dataset.id);
+    }
+  });
+
+  shadow.addEventListener('click', function (e) {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const shotNode = target.closest('.shot-fig, figure.shot');
+    if (shotNode && notesResultEl.contains(shotNode)) {
+      const shot = findShot(shotNode.dataset.shot);
+      if (shot) { seek(shot.t + 0.02); return; }
+    }
+    const tm = target.closest('.tm');
+    if (tm) {
+      seek(Number(tm.dataset.t) || 0);
+      return;
+    }
+    const exp = target.closest('[data-export]');
+    if (exp && !exp.disabled) exportSubs(exp.dataset.export);
+  });
+
+  copyAllBtn.addEventListener('click', function () {
+    if (!state.cues.length) return;
+    copyPlain(state.cues.map(function (c) { return c.content; }).join('\n'), '已复制全部字幕');
+  });
+
+  cfgStyleEl.addEventListener('change', function () {
+    customWrapEl.style.display = cfgStyleEl.value === 'custom' ? '' : 'none';
+  });
+
+  cfgVModelEl.addEventListener('input', function () {
+    vFieldsWrapEl.style.display = cfgVModelEl.value.trim() ? '' : 'none';
+  });
+
+  if (cfgAsrTypeEl) {
+    cfgAsrTypeEl.addEventListener('change', function () {
+      if (cfgAsrTypeEl.value === 'deepseek') {
+        const curBase = cfgAsrBaseEl.value.trim();
+        if (!curBase || /groq|openai|siliconflow|localhost|127\.0\.0\.1/i.test(curBase)) {
+          cfgAsrBaseEl.value = 'https://api.deepseek.com';
+        }
+        // 转写 Key 为空时，顺手复用上面填的 DeepSeek Key
+        if (!cfgAsrKeyEl.value.trim() && cfgKeyEl.value.trim()) cfgAsrKeyEl.value = cfgKeyEl.value.trim();
+      } else if (/^https?:\/\/api\.deepseek\.com(\/v1)?\/?$/i.test(cfgAsrBaseEl.value.trim())) {
+        // 从 DeepSeek 切回 Whisper：清掉 DeepSeek 地址，避免误连 /audio/transcriptions
+        cfgAsrBaseEl.value = '';
+      }
+      syncAsrTypeUi();
+    });
+  }
+
+  cfgSaveBtn.addEventListener('click', function () {
+    const cfg = readCfgFromForm();
+    saveCfg(cfg);
+    state.cfg = cfg;
+    setCfgStatus('已保存到本机');
+  });
+
+  cfgTestBtn.addEventListener('click', function () { testConnection(); });
+
+  genBtn.addEventListener('click', function () { generateNotes(); });
+
+  copyMdBtn.addEventListener('click', function () {
+    if (!state.notes) return;
+    const lookup = makeShotLookup(state.shotDescMap);
+    copyPlain(mdForCopy(state.notes, lookup), '已复制 Markdown 文本');
+    setNoteStatus('已复制 Markdown 文本（不含图片数据；含图请用「下载 .md」或「下载 HTML」）');
+  });
+
+  dlMdBtn.addEventListener('click', function () {
+    if (!state.notes) return;
+    const title = state.title || 'bilibili';
+    const lookup = makeShotLookup(state.shotDescMap);
+    const body = mdWithEmbeddedImages(state.notes, lookup);
+    const md = '# ' + title + ' · 视频笔记\n\n> 来源：' + location.href.split('#')[0] +
+      '\n> 生成时间：' + new Date().toLocaleString() + '\n\n' + body + '\n';
+    const name = safeName(title) + '_笔记.md';
+    downloadText(name, md, 'text/markdown');
+    setNoteStatus('已下载 ' + name + '（截图已以 base64 内嵌）');
+  });
+
+  dlHtmlBtn.addEventListener('click', function () {
+    if (!state.notes) return;
+    downloadNotesHtml(state.notes, makeShotLookup(state.shotDescMap), '图文笔记');
+  });
+
+  plainHtmlBtn.addEventListener('click', function () {
+    const md = buildPlainNoteMd();
+    if (!md) { setNoteStatus('还没有字幕或截图，无法导出图文稿', true); return; }
+    downloadNotesHtml(md, makeShotLookup({}), '图文稿');
+  });
+
+  // 来自 background 的语音转写进度 / 完成 / 错误事件
+  try {
+    chrome.runtime.onMessage.addListener(function (msg) {
+      if (!msg || msg.type !== 'asrEvent') return;
+      handleAsrEvent(msg);
+    });
+  } catch (e) { /* ignore */ }
+
+  // 全局快捷键 Alt+S：截当前帧（全屏时面板不可见，但截图会存入）
+  document.addEventListener('keydown', function (e) {
+    if (!(e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 's' || e.key === 'S' || e.code === 'KeyS'))) return;
+    if (!getHrefKey()) return;
+    const t = e.target;
+    const tag = t && t.tagName ? String(t.tagName).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+    e.preventDefault();
+    captureShot();
+  }, true);
+
+  /* ============================================================
+   * 初始化
+   * ============================================================ */
+  function startWatcher() {
+    if (watcherTimer) return;
+    watcherTimer = setInterval(function () {
+      const key = getHrefKey();
+      if (key !== state.hrefKey) {
+        if (key) {
+          fabEl.style.display = '';
+          if (panelPref !== '0' && panelEl.classList.contains('hidden')) setPanelOpen(true, true);
+          loadVideo();
+        } else {
+          state.hrefKey = '';
+          fabEl.style.display = 'none';
+          setPanelOpen(false, true);
+        }
+      }
+      if (key) {
+        const v = getVideo();
+        if (v) bindVideo(v);
+      }
+    }, 800);
+  }
+
+  let watcherTimer = null;
+
+  async function bootstrap() {
+    let store = {};
+    try { store = await storageGet([CFG_KEY, PANEL_KEY]); } catch (e) { store = {}; }
+    state.cfg = Object.assign({}, DEFAULT_CFG, store[CFG_KEY] || {});
+    panelPref = store[PANEL_KEY] === undefined ? null : store[PANEL_KEY];
+    applyCfgToForm(state.cfg);
+    if (state.cfg.apiKey) aiBoxEl.open = false;
+
+    const key = getHrefKey();
+    if (!key) {
+      fabEl.style.display = 'none';
+      setPanelOpen(false, true);
+    } else {
+      setPanelOpen(panelPref !== '0', true);
+      loadVideo();
+    }
+    startWatcher();
+  }
+
+  bootstrap();
+})();
