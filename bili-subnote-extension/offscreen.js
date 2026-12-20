@@ -18,15 +18,149 @@ chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
   runAsrJob(msg).catch(function (err) {
     if (err && err.cancelled) return;
     sendEvent(msg, { kind: 'error', error: String((err && err.message) || err || '未知错误') });
+  }).finally(function () {
+    cancelledJobs.delete(msg.jobId);
   });
 });
 
 function checkCancelled(job) {
   if (!job || !cancelledJobs.has(job.jobId)) return;
-  cancelledJobs.delete(job.jobId);
   const e = new Error('已取消');
   e.cancelled = true;
   throw e;
+}
+
+/* ============================================================
+ * 断点续传 / 重试 / 取消 辅助
+ * ============================================================ */
+function storageGetAsync(keys) {
+  return new Promise(function (resolve) {
+    try {
+      chrome.storage.local.get(keys, function (res) {
+        void chrome.runtime.lastError;
+        resolve(res || {});
+      });
+    } catch (e) { resolve({}); }
+  });
+}
+
+function storageSetAsync(obj) {
+  return new Promise(function (resolve) {
+    try {
+      chrome.storage.local.set(obj, function () {
+        const err = chrome.runtime.lastError;
+        resolve(!err);
+      });
+    } catch (e) { resolve(false); }
+  });
+}
+
+function storageRemoveAsync(keys) {
+  return new Promise(function (resolve) {
+    try {
+      if (!chrome.storage.local || typeof chrome.storage.local.remove !== 'function') { resolve(false); return; }
+      chrome.storage.local.remove(keys, function () {
+        void chrome.runtime.lastError;
+        resolve(true);
+      });
+    } catch (e) { resolve(false); }
+  });
+}
+
+function partCacheKey(job, index) {
+  return 'asr_part_' + (job.resumeKey || ('job_' + job.jobId)) + '_' + index;
+}
+
+const RETRY_DELAYS_MS = [1000, 2500];
+const MAX_RETRY_WAIT_MS = 10000;
+
+function sleepRetry(job, ms) {
+  return new Promise(function (resolve, reject) {
+    const started = Date.now();
+    const timer = setInterval(function () {
+      try {
+        checkCancelled(job);
+      } catch (e) {
+        clearInterval(timer);
+        reject(e);
+        return;
+      }
+      if (Date.now() - started >= ms) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, Math.min(100, Math.max(20, ms)));
+  });
+}
+
+function isRetryableStatus(status) {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+function retryAfterMs(resp) {
+  try {
+    const raw = resp && resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('retry-after') : null;
+    if (raw && /^\d+$/.test(String(raw).trim())) {
+      return Math.min(MAX_RETRY_WAIT_MS, Number(String(raw).trim()) * 1000);
+    }
+  } catch (e) { /* ignore */ }
+  return 0;
+}
+
+// 发请求并在 网络错误 / 超时 / 429 / 5xx 时按退避自动重试 2 次；401/403/400 等立即失败
+async function fetchWithRetry(job, url, buildInit, label) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    checkCancelled(job);
+    const ctrl = new AbortController();
+    const timer = setTimeout(function () { ctrl.abort(); }, 240000);
+    let resp = null;
+    let raw = '';
+    try {
+      const init = Object.assign({}, buildInit(), { signal: ctrl.signal });
+      resp = await fetch(url, init);
+      raw = await resp.text();
+    } catch (e) {
+      clearTimeout(timer);
+      // 若是用户取消导致的中断，直接抛出取消；否则按超时/网络错误重试
+      try { checkCancelled(job); } catch (ce) { throw ce; }
+      const isAbort = e && e.name === 'AbortError';
+      lastErr = new Error(label + '请求失败：' + (isAbort ? '超时' : ((e && e.message) || e)));
+      if (attempt < RETRY_DELAYS_MS.length) {
+        sendEvent(job, { kind: 'progress', text: label + '请求失败，' + Math.round(RETRY_DELAYS_MS[attempt] / 1000) + ' 秒后重试（' + (attempt + 1) + '/' + RETRY_DELAYS_MS.length + '）…' });
+        await sleepRetry(job, RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw lastErr;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (resp.status >= 200 && resp.status < 300) return { r: resp, raw: raw };
+
+    const msg = apiErrorText(raw);
+    lastErr = new Error(label + '（HTTP ' + resp.status + '）：' + msg);
+    lastErr.status = resp.status;
+    if (isRetryableStatus(resp.status) && attempt < RETRY_DELAYS_MS.length) {
+      const wait = (resp.status === 429 && retryAfterMs(resp)) || RETRY_DELAYS_MS[attempt];
+      sendEvent(job, {
+        kind: 'progress',
+        text: label + '暂时不可用（HTTP ' + resp.status + '），' + Math.max(1, Math.round(wait / 1000)) + ' 秒后重试（' + (attempt + 1) + '/' + RETRY_DELAYS_MS.length + '）…',
+      });
+      await sleepRetry(job, wait);
+      continue;
+    }
+    throw lastErr;
+  }
+  throw lastErr || new Error(label + '请求失败');
+}
+
+function partFailureMessage(partNo, planned, done, err) {
+  let msg = '第 ' + partNo + '/' + planned + ' 段转写失败：' + ((err && err.message) || err);
+  if (done > 0) {
+    msg += '。已完成 ' + done + '/' + planned + ' 段并保留缓存，下次点「转写」将从断点继续';
+  }
+  return msg;
 }
 
 function sendEvent(job, payload) {
@@ -146,31 +280,17 @@ async function decodeToMonoPcm(arrayBuffer) {
   return { mono: decoded.getChannelData(0), sampleRate: sr, length: decoded.length };
 }
 
-async function transcribeDeepSeek(cfg, blob, filename) {
+async function transcribeDeepSeek(job, cfg, blob, filename) {
   const url = deepseekAsrEndpoint(cfg.baseUrl);
-  const fd = new FormData();
-  fd.append('file', blob, filename);
   const headers = {};
   if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
 
-  let r;
-  let raw = '';
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(function () { ctrl.abort(); }, 180000);
-    try {
-      r = await fetch(url, { method: 'POST', headers: headers, body: fd, signal: ctrl.signal });
-      raw = await r.text();
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch (e) {
-    throw new Error('请求 DeepSeek 语音识别失败：' + (e && e.name === 'AbortError' ? '超时' : ((e && e.message) || e)));
-  }
-
-  if (r.status < 200 || r.status >= 300) {
-    throw new Error('DeepSeek ASR 错误（HTTP ' + r.status + '）：' + apiErrorText(raw));
-  }
+  const res = await fetchWithRetry(job, url, function () {
+    const fd = new FormData();
+    fd.append('file', blob, filename);
+    return { method: 'POST', headers: headers, body: fd };
+  }, 'DeepSeek ASR');
+  const raw = res.raw;
   let j = null;
   try { j = JSON.parse(raw); } catch (e) { j = null; }
   if (!j || typeof j !== 'object') throw new Error('DeepSeek ASR 返回不是 JSON：' + String(raw || '').slice(0, 120));
@@ -187,8 +307,22 @@ async function runDeepSeekJob(job, cfg, parsed) {
   });
   if (!planned) planned = 1;
 
+  // 断点续传：每完成一段立即缓存（按 resumeKey + 段号），失败/取消后再次转写自动复用
+  const plannedKeys = [];
+  for (let k = 1; k <= planned; k++) plannedKeys.push(partCacheKey(job, k));
+  const cacheStore = await storageGetAsync(plannedKeys);
+  let reused = 0;
+  for (let k = 0; k < plannedKeys.length; k++) {
+    const hit = cacheStore[plannedKeys[k]];
+    if (hit && Array.isArray(hit.cues)) reused++;
+  }
+  if (reused > 0) {
+    sendEvent(job, { kind: 'progress', text: '已找到 ' + reused + '/' + planned + ' 段缓存，将从断点继续…' });
+  }
+
   const allCues = [];
   let partNo = 0;
+  let done = 0;
   for (let ci = 0; ci < chunks.length; ci++) {
     checkCancelled(job);
     const c = chunks[ci];
@@ -205,20 +339,40 @@ async function runDeepSeekJob(job, cfg, parsed) {
       const segStartSec = (c.offset || 0) + start / sr;
       const segEndSec = (c.offset || 0) + end / sr;
       partNo++;
+      const key = partCacheKey(job, partNo);
+      const cached = cacheStore[key];
+      if (cached && Array.isArray(cached.cues)) {
+        cached.cues.forEach(function (q) { allCues.push(q); });
+        done++;
+        sendEvent(job, { kind: 'progress', text: '第 ' + partNo + '/' + planned + ' 段已有缓存，跳过（已完成 ' + done + '/' + planned + '，复用 ' + reused + ' 段）…' });
+        continue;
+      }
       sendEvent(job, {
         kind: 'progress',
         text: '正在转写第 ' + partNo + '/' + planned + ' 段（DeepSeek，约 ' + Math.round((end - start) / sr) + ' 秒）…',
       });
       const wav = encodeWav16Blob(pcm.mono, start, end, sr);
-      const text = await transcribeDeepSeek(cfg, wav, 'part_' + partNo + '.wav');
-      checkCancelled(job);
-      if (text) {
-        const cues = self.BiliAsr.splitTextToCues(text, segStartSec, segEndSec);
-        cues.forEach(function (q) { allCues.push(q); });
+      let text = '';
+      try {
+        text = await transcribeDeepSeek(job, cfg, wav, 'part_' + partNo + '.wav');
+      } catch (e) {
+        if (e && e.cancelled) throw e;
+        throw new Error(partFailureMessage(partNo, planned, done, e));
       }
+      checkCancelled(job);
+      const cues = text ? self.BiliAsr.splitTextToCues(text, segStartSec, segEndSec) : [];
+      const payload = {};
+      payload[key] = { cues: cues, ts: Date.now() };
+      await storageSetAsync(payload);
+      cacheStore[key] = { cues: cues };
+      cues.forEach(function (q) { allCues.push(q); });
+      done++;
+      if (planned > 1) sendEvent(job, { kind: 'progress', text: '已完成 ' + done + '/' + planned + ' 段…' });
     }
   }
 
+  // 全部完成：清理分段缓存（保留最终字幕缓存 asr_cues_*）
+  await storageRemoveAsync(plannedKeys);
   allCues.sort(function (a, b) { return a.from - b.from; });
   if (!allCues.length) throw new Error('转写完成，但没有识别到有效内容');
   sendEvent(job, { kind: 'done', cues: allCues });
@@ -302,7 +456,7 @@ function toAbsoluteCues(cues, offsetSec, chunkDurSec) {
   return out;
 }
 
-async function transcribeChunk(cfg, blob, filename, offsetSec, chunkDurSec) {
+async function transcribeChunk(job, cfg, blob, filename, offsetSec, chunkDurSec) {
   const url = transcriptionEndpoint(cfg.baseUrl);
   const headers = {};
   if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
@@ -321,40 +475,29 @@ async function transcribeChunk(cfg, blob, filename, offsetSec, chunkDurSec) {
 
   for (let a = 0; a < attempts.length; a++) {
     const att = attempts[a];
-    const fd = new FormData();
-    fd.append('file', blob, filename);
-    fd.append('model', cfg.model);
-    fd.append('response_format', att.format);
-    if (langOk) fd.append('language', lang);
-    if (att.gran) fd.append('timestamp_granularities[]', 'segment');
-
-    let r;
-    let raw = '';
-    let contentType = '';
+    let res;
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(function () { ctrl.abort(); }, 240000);
-      try {
-        r = await fetch(url, { method: 'POST', headers: headers, body: fd, signal: ctrl.signal });
-        contentType = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
-        raw = await r.text();
-      } finally {
-        clearTimeout(timer);
-      }
+      res = await fetchWithRetry(job, url, function () {
+        const fd = new FormData();
+        fd.append('file', blob, filename);
+        fd.append('model', cfg.model);
+        fd.append('response_format', att.format);
+        if (langOk) fd.append('language', lang);
+        if (att.gran) fd.append('timestamp_granularities[]', 'segment');
+        return { method: 'POST', headers: headers, body: fd };
+      }, '转写接口');
     } catch (e) {
-      lastErr = new Error('请求转写接口失败：' + (e && e.name === 'AbortError' ? '超时' : ((e && e.message) || e)));
-      continue;
+      lastErr = e;
+      // 400/415/422 可能是参数或 response_format 不被支持，换下一种格式再试；
+      // 401/403/404、重试耗尽的 429/5xx、网络错误直接向上抛出
+      const st = e && e.status;
+      if (st === 400 || st === 415 || st === 422) continue;
+      throw e;
     }
 
-    if (r.status < 200 || r.status >= 300) {
-      const msg = apiErrorText(raw);
-      lastErr = new Error('HTTP ' + r.status + '：' + msg);
-      // 鉴权/地址/限流/服务端错误，重试其它格式没有意义
-      if (r.status === 401 || r.status === 403 || r.status === 404 || r.status === 429 || r.status >= 500) {
-        throw lastErr;
-      }
-      continue; // 400 / 415 / 422：可能是参数或 response_format 不被支持，换格式再试
-    }
+    const r = res.r;
+    const raw = res.raw;
+    const contentType = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
 
     let j = null;
     try { j = JSON.parse(raw); } catch (e) { j = null; }
@@ -397,7 +540,7 @@ async function runAsrJob(job) {
   const isDs = String(cfg.provider || '').toLowerCase() === 'deepseek';
   if (!Array.isArray(job.urls) || !job.urls.length) throw new Error('缺少音频地址');
   if (!cfg.baseUrl || (!isDs && !cfg.model)) throw new Error('缺少语音转写配置');
-  cancelledJobs.delete(job.jobId);
+  checkCancelled(job);
 
   const buf = await downloadAudio(job.urls, job);
   checkCancelled(job);
@@ -416,10 +559,32 @@ async function runAsrJob(job) {
     return;
   }
 
+  // Whisper 兼容：每完成一段立即缓存，失败/取消后重新转写可从断点继续
+  const partKeys = [];
+  for (let k = 0; k < total; k++) partKeys.push(partCacheKey(job, k));
+  const cacheStore = await storageGetAsync(partKeys);
+  let reused = 0;
+  for (let k = 0; k < total; k++) {
+    const hit = cacheStore[partKeys[k]];
+    if (hit && Array.isArray(hit.cues)) reused++;
+  }
+  if (reused > 0) {
+    sendEvent(job, { kind: 'progress', text: '已找到 ' + reused + '/' + total + ' 段缓存，将从断点继续…' });
+  }
+
   const allCues = [];
+  let done = 0;
   for (let i = 0; i < total; i++) {
     checkCancelled(job);
     const c = chunks[i];
+    const pkey = partKeys[i];
+    const cached = cacheStore[pkey];
+    if (cached && Array.isArray(cached.cues)) {
+      cached.cues.forEach(function (q) { allCues.push(q); });
+      done++;
+      sendEvent(job, { kind: 'progress', text: '第 ' + (i + 1) + '/' + total + ' 段已有缓存，跳过（已完成 ' + done + '/' + total + '，复用 ' + reused + ' 段）…' });
+      continue;
+    }
     sendEvent(job, {
       kind: 'progress',
       text: total > 1
@@ -427,11 +592,25 @@ async function runAsrJob(job) {
         : '正在转写音频…',
     });
     const blob = new Blob(c.parts, { type: 'audio/mp4' });
-    const partCues = await transcribeChunk(cfg, blob, 'part_' + (i + 1) + '.m4a', c.offset || 0, c.duration || 0);
+    let partCues;
+    try {
+      partCues = await transcribeChunk(job, cfg, blob, 'part_' + (i + 1) + '.m4a', c.offset || 0, c.duration || 0);
+    } catch (e) {
+      if (e && e.cancelled) throw e;
+      throw new Error(partFailureMessage(i + 1, total, done, e));
+    }
     checkCancelled(job);
+    const payload = {};
+    payload[pkey] = { cues: partCues, ts: Date.now() };
+    await storageSetAsync(payload);
+    cacheStore[pkey] = { cues: partCues };
     partCues.forEach(function (q) { allCues.push(q); });
+    done++;
+    if (total > 1) sendEvent(job, { kind: 'progress', text: '已完成 ' + done + '/' + total + ' 段…' });
   }
 
+  // 全部完成：清理分段缓存（最终字幕后端/内容脚本会缓存到 asr_cues_*）
+  await storageRemoveAsync(partKeys);
   allCues.sort(function (a, b) { return a.from - b.from; });
   if (!allCues.length) throw new Error('转写完成，但没有识别到有效内容');
   sendEvent(job, { kind: 'done', cues: allCues });

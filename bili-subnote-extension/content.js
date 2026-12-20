@@ -121,6 +121,24 @@
     custom: '',
   };
 
+  const NOTE_REWRITE_MODES = {
+    shorter: {
+      verb: '精简',
+      running: 'AI 正在精简笔记（保留时间戳与截图）…',
+      prompt: '请把下面的视频笔记压缩得更精简：保留所有章节标题与 [mm:ss] 时间戳；每条要点压缩为一句话以内，删去重复与修饰；不新增任何信息；保留所有截图占位符 ![..](shot:..) 且每张恰好一次。只输出 Markdown 笔记本身，不要开场白或结束语。',
+    },
+    detail: {
+      verb: '展开',
+      running: 'AI 正在展开笔记（保留时间戳与截图）…',
+      prompt: '请在不编造的前提下把下面的视频笔记展开得更具体：把每条要点补充为 2-3 句解释（只解释笔记中已有内容，不添加笔记之外的新事实、数字或结论）；保留所有章节结构、[mm:ss] 时间戳与截图占位符 ![..](shot:..)（每张恰好一次）。只输出 Markdown 笔记本身，不要开场白或结束语。',
+    },
+    cards: {
+      verb: '改写为问答卡片',
+      running: 'AI 正在把笔记改写成问答卡片…',
+      prompt: '请把下面的视频笔记改写成问答卡片：按原笔记顺序输出 5-12 组问答，每组格式为 "### [mm:ss] 问题：……" 与 "**答：** ……"；时间戳取自原笔记，保留所有截图占位符 ![..](shot:..) 且每张恰好一次；不编造原笔记中没有的信息。只输出 Markdown 笔记本身，不要开场白或结束语。',
+    },
+  };
+
   /* ============================================================
    * 服务商预设（自动填接口地址与常用模型；API Key 仍由用户填写）
    * ============================================================ */
@@ -771,6 +789,11 @@
   }
   .note-hist select:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(0, 174, 236, .12); }
   .note-meta { margin: 0 0 8px; padding: 6px 10px; border-radius: 8px; background: var(--bg-soft); color: var(--text-3); font-size: 11px; line-height: 1.55; }
+  .note-rewrite { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 8px; }
+  .note-rewrite.hidden { display: none; }
+  .note-rewrite-label { font-size: 11px; color: var(--text-3); margin-right: 2px; }
+  .note-rewrite .btn { height: 26px; padding: 0 9px; font-size: 11.5px; color: var(--text-2); border-color: var(--line); }
+  .note-rewrite .btn:hover:not(:disabled) { color: var(--brand-dark); border-color: #bfe6f7; background: var(--brand-soft); }
   .note-edit { margin: 0 0 10px; }
   .note-edit-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; font-size: 11px; color: var(--text-2); }
   .note-edit-actions { display: flex; gap: 6px; }
@@ -1057,6 +1080,12 @@
         <select id="noteHistory" title="重新生成不会覆盖旧版本，可随时切回查看或导出"></select>
       </div>
       <div id="noteMeta" class="note-meta hidden"></div>
+      <div id="noteRewriteRow" class="note-rewrite hidden">
+        <span class="note-rewrite-label">AI 再整理</span>
+        <button class="btn" id="rewriteShorter" type="button" title="保留时间戳与截图，把笔记压缩得更短">更精简</button>
+        <button class="btn" id="rewriteDetail" type="button" title="在不编造的前提下把要点展开得更具体">更详细</button>
+        <button class="btn" id="rewriteCards" type="button" title="把当前笔记改写成问答卡片">转问答卡片</button>
+      </div>
       <div id="noteEditWrap" class="note-edit hidden">
         <div class="note-edit-bar">
           <span>编辑 Markdown · Ctrl/⌘+Enter 保存 · Esc 取消</span>
@@ -1174,6 +1203,10 @@
   const noteEditorEl = qs('#noteEditor');
   const noteEditSaveBtn = qs('#noteEditSave');
   const noteEditCancelBtn = qs('#noteEditCancel');
+  const noteRewriteRowEl = qs('#noteRewriteRow');
+  const rewriteShorterBtn = qs('#rewriteShorter');
+  const rewriteDetailBtn = qs('#rewriteDetail');
+  const rewriteCardsBtn = qs('#rewriteCards');
   const exportBtns = Array.from(shadow.querySelectorAll('[data-export]'));
   const tabBtns = Array.from(shadow.querySelectorAll('.tab'));
   const onboardEl = qs('#onboard');
@@ -1618,6 +1651,7 @@
     updateExportButtons();
     setNoteStatus('');
     renderNotesPlaceholder();
+    setNotesButtons();
     refreshShotsViews();
     updateAsrUi();
     updateGenUI(false);
@@ -1770,15 +1804,35 @@
     }).sort(function (a, b) { return a.from - b.from; });
   }
 
+  function rewriteButtons() {
+    return [rewriteShorterBtn, rewriteDetailBtn, rewriteCardsBtn].filter(Boolean);
+  }
+
   function updateAsrUi() {
     if (asrBtn) {
-      asrBtn.disabled = !!state.asrRunning;
-      asrBtn.textContent = state.asrRunning ? '转写中…' : '转写';
+      asrBtn.disabled = false;
+      asrBtn.textContent = state.asrRunning ? '取消转写' : '转写';
+      asrBtn.title = state.asrRunning
+        ? '取消当前转写（已完成的分段会保留，下次可继续）'
+        : '没有字幕时：下载本视频音频，用语音转写接口生成带时间戳的字幕';
     }
     Array.prototype.slice.call(subListEl.querySelectorAll('.asr-cta')).forEach(function (b) {
       b.disabled = !!state.asrRunning;
       b.textContent = state.asrRunning ? '转写中…' : '语音转写生成字幕';
     });
+  }
+
+  function cancelAsr() {
+    if (!state.asrRunning) return;
+    const jobId = state.asrJobId;
+    state.asrRunning = false;
+    state.asrJobId = '';
+    state.asrProgress = '';
+    updateAsrUi();
+    setSubStatus('已取消转写；已完成的分段已保留，下次点「转写」可继续', false);
+    try {
+      chrome.runtime.sendMessage({ type: 'asrCancel', jobId: jobId }, function () { void (chrome.runtime && chrome.runtime.lastError); });
+    } catch (e) { /* ignore */ }
   }
 
   function focusAsrCta() {
@@ -1902,6 +1956,12 @@
     state.asrProgress = '正在获取音频流…';
     updateAsrUi();
     setSubStatus(state.asrProgress);
+    // 断点续传标识：同一视频 + 转写通道/接口/模型/语言共用分段缓存
+    const resumeKey = md5([
+      state.bvid || '', state.cid || 0,
+      cfg.asrType || 'whisper', String(cfg.asrBaseUrl || '').trim(),
+      cfg.asrModel || '', cfg.asrType === 'deepseek' ? '' : (cfg.asrLang || ''),
+    ].join('|')).slice(0, 12);
 
     try {
       // 1) 获取 DASH 音频地址（content 上下文 fetch 才带 B 站登录 Cookie）
@@ -1924,6 +1984,7 @@
           chrome.runtime.sendMessage({
             type: 'asrStart',
             jobId: jobId,
+            resumeKey: resumeKey,
             urls: urls,
             duration: Number(state.duration) || 0,
             cfg: {
@@ -2802,7 +2863,7 @@
   }
 
   function openNoteEditor() {
-    if (!state.notes || !noteEditWrapEl || !noteEditorEl) return;
+    if (state.notesLoading || !state.notes || !noteEditWrapEl || !noteEditorEl) return;
     state.noteEditing = true;
     noteEditorEl.value = state.notes;
     noteEditWrapEl.classList.remove('hidden');
@@ -2868,6 +2929,7 @@
       editNoteBtn.disabled = !has || editing;
       editNoteBtn.classList.toggle('hidden', !has);
     }
+    if (noteRewriteRowEl) noteRewriteRowEl.classList.toggle('hidden', !has || editing);
     updatePlainBtn();
   }
 
@@ -3214,6 +3276,8 @@
   function updateGenUI(loading) {
     genBtn.disabled = !!loading;
     genBtn.textContent = loading ? '生成中…' : '生成笔记';
+    rewriteButtons().forEach(function (b) { b.disabled = !!loading; });
+    if (noteHistoryEl) noteHistoryEl.disabled = !!loading;
   }
 
   async function generateNotes() {
@@ -3346,6 +3410,76 @@
     }
   }
 
+  // 一键再整理当前笔记（更精简 / 更详细 / 转问答卡片）：保留截图与时间戳，结果作为新历史版本
+  async function rewriteNote(kind) {
+    if (state.notesLoading || state.noteEditing || !state.notes) return;
+    const mode = NOTE_REWRITE_MODES[kind];
+    if (!mode) return;
+    const cfg = readCfgFromForm();
+    const bad = validateCfg(cfg);
+    if (bad) { setNoteStatus(bad, true); return; }
+    saveCfg(cfg);
+    state.cfg = cfg;
+    const origins = collectCfgOrigins(cfg, 'ai');
+    const perm = await ensureHostAccess(origins);
+    if (!perm.granted) {
+      setNoteStatus('尚未授权访问 AI 接口域名，请按提示授权后重试', true);
+      promptHostPermission(origins);
+      return;
+    }
+    const runKey = state.hrefKey;
+    const token = ++notesGenToken;
+    const isStale = function () { return token !== notesGenToken || state.hrefKey !== runKey; };
+    const baseNote = state.notes;
+    const baseDescMap = Object.assign({}, state.shotDescMap || {});
+    const curEntry = (state.notesHist && state.notesHistIndex >= 0) ? state.notesHist[state.notesHistIndex] : null;
+    state.notesLoading = true;
+    updateGenUI(true);
+    genBtn.textContent = '处理中…';
+    setNoteStatus(mode.running);
+    try {
+      const reply = await callChat(cfg, [
+        { role: 'system', content: '你是严谨的视频笔记编辑，只能依据给定笔记改写，不得编造笔记中没有的事实、数字或结论；必须保留 [mm:ss] 时间戳与所有 ![..](shot:ID) 截图占位符。' },
+        { role: 'user', content: mode.prompt + '\n\n===== 原始笔记 开始 =====\n' + baseNote + '\n===== 原始笔记 结束 =====' },
+      ]);
+      if (isStale()) return;
+      if (!reply || !reply.trim()) throw new Error('AI 返回了空内容');
+      let finalNote = reply.trim();
+      // 以原笔记中实际包含的截图为准：清掉模型编造的占位符，补齐漏掉的
+      const activeShots = (state.shots || []).filter(function (s) {
+        return cfg.useShots !== false && s.include !== false && baseNote.indexOf('(shot:' + s.id + ')') !== -1;
+      });
+      if (activeShots.length) {
+        const activeIds = {};
+        activeShots.forEach(function (s) { activeIds[s.id] = true; });
+        finalNote = finalNote.replace(/!\[[^\]]*\]\(shot:([A-Za-z0-9_-]+)\)/g, function (m, id) {
+          return activeIds[id] ? m : '';
+        });
+        const missing = activeShots.filter(function (s) { return finalNote.indexOf('(shot:' + s.id + ')') === -1; });
+        if (missing.length) {
+          missing.sort(function (a, b) { return a.t - b.t; });
+          finalNote += '\n\n## 附：截图\n\n' + missing.map(function (s) {
+            return '![截图](shot:' + s.id + ')';
+          }).join('\n\n') + '\n';
+        }
+      }
+      state.notes = finalNote;
+      state.shotDescMap = baseDescMap;
+      const added = pushNotesHistory(finalNote, baseDescMap, curEntry ? curEntry.style : cfg.style);
+      renderNotesContent();
+      setNoteStatus((added ? ('已' + mode.verb + '并保存为新版本') : ('已' + mode.verb + '（与最新版本相同）')) + ' · ' + new Date().toLocaleTimeString());
+    } catch (err) {
+      if (isStale()) return;
+      setNoteStatus('处理失败：' + (err && err.message ? err.message : String(err)), true);
+      renderNotesContent();
+    } finally {
+      if (!isStale()) {
+        state.notesLoading = false;
+        updateGenUI(false);
+      }
+    }
+  }
+
   async function testConnection() {
     const cfg = readCfgFromForm();
     const bad = validateCfg(cfg);
@@ -3439,7 +3573,10 @@
 
   quickShotBtn.addEventListener('click', function () { captureShot(); });
   if (clearShotsBtn) clearShotsBtn.addEventListener('click', function () { clearShots(); });
-  if (asrBtn) asrBtn.addEventListener('click', function () { startAsr(); });
+  if (asrBtn) asrBtn.addEventListener('click', function () {
+    if (state.asrRunning) cancelAsr();
+    else startAsr();
+  });
 
   trackSelEl.addEventListener('change', function () {
     const idx = parseInt(trackSelEl.value, 10);
@@ -3653,6 +3790,10 @@
       else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeNoteEditor(); }
     });
   }
+
+  if (rewriteShorterBtn) rewriteShorterBtn.addEventListener('click', function () { rewriteNote('shorter'); });
+  if (rewriteDetailBtn) rewriteDetailBtn.addEventListener('click', function () { rewriteNote('detail'); });
+  if (rewriteCardsBtn) rewriteCardsBtn.addEventListener('click', function () { rewriteNote('cards'); });
 
   // 来自 background 的语音转写进度 / 完成 / 错误事件
   try {

@@ -7,6 +7,8 @@
 // 3) api.bilibili.com 不经过这里，由 content script 在页面上下文携带 Cookie 直接请求
 
 let offscreenPromise = null;
+// 取消发生在 offscreen 尚未创建/任务尚未送达时：先记下来，等 handleAsrStart 启动时消费
+const pendingCancelledJobs = new Set();
 
 /* ============================================================
  * B 站音频 CDN 防盗链：为扩展自身发出的请求注入 Referer
@@ -275,6 +277,10 @@ async function sendToOffscreen(payload) {
 async function handleAsrStart(msg, sender) {
   if (!sender || !sender.tab || !sender.tab.id) return { ok: false, error: '无法定位当前视频标签页' };
   if (!Array.isArray(msg.urls) || !msg.urls.length) return { ok: false, error: '缺少音频地址' };
+  if (msg.jobId && pendingCancelledJobs.has(msg.jobId)) {
+    pendingCancelledJobs.delete(msg.jobId);
+    return { ok: false, error: '已取消' };
+  }
   const isDs = !!(msg.cfg && String(msg.cfg.provider || '').toLowerCase() === 'deepseek');
   if (!msg.cfg || !msg.cfg.baseUrl || (!isDs && !msg.cfg.model)) return { ok: false, error: '缺少语音转写接口配置' };
   if (isDs && !msg.cfg.apiKey) return { ok: false, error: 'DeepSeek 语音识别需要 API Key' };
@@ -285,15 +291,30 @@ async function handleAsrStart(msg, sender) {
     console.warn('[asr] 注册 Referer 规则失败（继续尝试下载）：', (e && e.message) || e);
   }
   await ensureOffscreen();
+  // 创建 offscreen 期间被取消：不启动任务
+  if (msg.jobId && pendingCancelledJobs.has(msg.jobId)) {
+    pendingCancelledJobs.delete(msg.jobId);
+    return { ok: false, error: '已取消' };
+  }
+  if (msg.jobId) pendingCancelledJobs.delete(msg.jobId);
   await sendToOffscreen({
     target: 'offscreen',
     type: 'asrRun',
     jobId: msg.jobId,
+    resumeKey: msg.resumeKey || '',
     tabId: sender.tab.id,
     urls: msg.urls,
     duration: msg.duration || 0,
     cfg: msg.cfg,
   });
+  // 发送期间又收到取消：补发一次取消并清理标记（offscreen 也会在启动/检查点自行停下）
+  if (msg.jobId && pendingCancelledJobs.has(msg.jobId)) {
+    pendingCancelledJobs.delete(msg.jobId);
+    try {
+      await sendToOffscreen({ target: 'offscreen', type: 'asrCancel', jobId: msg.jobId });
+      return { ok: false, error: '已取消' };
+    } catch (e) { /* offscreen 应已收到 asrRun，由其自身检查点处理 */ }
+  }
   return { ok: true };
 }
 
@@ -385,11 +406,14 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
 
   if (msg.type === 'asrCancel') {
     if (!sender || sender.id !== chrome.runtime.id) return;
+    if (msg.jobId) pendingCancelledJobs.add(msg.jobId);
     (async function () {
       try {
         await sendToOffscreen({ target: 'offscreen', type: 'asrCancel', jobId: msg.jobId });
+        if (msg.jobId) pendingCancelledJobs.delete(msg.jobId);
         sendResponse({ ok: true });
       } catch (e) {
+        // offscreen 可能尚未创建（取消发生在启动阶段）：保留 pending 标记，由 handleAsrStart 消费
         sendResponse({ ok: false, error: String((e && e.message) || e) });
       }
     })();

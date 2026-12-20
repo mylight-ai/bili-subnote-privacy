@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B站字幕笔记",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "B站视频右侧字幕列表与 AI 笔记：点击跳转、导出字幕；无字幕时可用 Whisper 兼容接口或 DeepSeek 语音识别转写；截当前帧并生成带截图的时间轴笔记。",
   "permissions": ["storage", "unlimitedStorage", "offscreen", "declarativeNetRequestWithHostAccess"],
   "host_permissions": [
