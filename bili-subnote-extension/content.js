@@ -1533,6 +1533,8 @@
       if (editBtn) editBtn.style.visibility = '';
     }
     ta.addEventListener('keydown', function (ev) {
+      // 中文输入法选词时按 Enter 只确认候选词，不触发保存/取消
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); finish(true); }
       else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(false); }
     });
@@ -3786,6 +3788,7 @@
   if (noteEditCancelBtn) noteEditCancelBtn.addEventListener('click', function () { closeNoteEditor(); });
   if (noteEditorEl) {
     noteEditorEl.addEventListener('keydown', function (ev) {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); saveNoteEditor(); }
       else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeNoteEditor(); }
     });
