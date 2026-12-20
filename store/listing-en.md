@@ -38,5 +38,4 @@ Settings, API keys, screenshots, subtitle and note caches stay in your browser's
 
 ## Support
 
-- Email: `https://github.com/mylight-ai`
-- Homepage / issues: `https://github.com/mylight-ai`
+- Contact / issues: `https://github.com/mylight-ai`
