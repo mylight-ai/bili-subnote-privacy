@@ -1,15 +1,25 @@
 {
   "manifest_version": 3,
   "name": "B站字幕笔记",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "B站视频右侧字幕列表与 AI 笔记：点击跳转、导出字幕；无字幕时可用 Whisper 兼容接口或 DeepSeek 语音识别转写；截当前帧并生成带截图的时间轴笔记。",
   "permissions": ["storage", "unlimitedStorage", "offscreen", "declarativeNetRequestWithHostAccess"],
   "host_permissions": [
     "https://api.bilibili.com/*",
     "https://*.hdslb.com/*",
-    "https://*/*",
+    "https://*.bilivideo.com/*",
+    "https://*.bilivideo.cn/*",
+    "https://*.akamaized.net/*",
+    "https://*.mountaintoys.cn/*",
+    "https://*.solseed.cn/*",
+    "https://*.szbdyd.com/*",
+    "https://*.biliapi.net/*",
     "http://localhost/*",
     "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -21,8 +31,12 @@
       "run_at": "document_idle"
     }
   ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "action": {
-    "default_title": "B站字幕笔记"
+    "default_title": "B站字幕笔记 · 授权与隐私设置"
   },
   "icons": {
     "16": "icons/16.png",

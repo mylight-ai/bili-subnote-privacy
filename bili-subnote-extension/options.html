@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B站字幕笔记 · 授权与隐私</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 18px 48px; background: #f4f6f8; color: #18191c;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-size: 14px; line-height: 1.7;
+  }
+  .wrap { max-width: 780px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
+  header img { width: 44px; height: 44px; border-radius: 10px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 700; }
+  .sub { margin: 2px 0 0; font-size: 12px; color: #61666d; }
+  .card { background: #fff; border: 1px solid #e5e8eb; border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
+  h2 { margin: 0 0 8px; font-size: 15px; font-weight: 700; }
+  .desc, .tip { margin: 0 0 12px; font-size: 12px; color: #61666d; }
+  .tip { margin: 12px 0 0; color: #9499a0; }
+  .perm-row { display: flex; align-items: center; gap: 12px; padding: 12px 12px; border: 1px solid #eef0f2; border-radius: 10px; margin-bottom: 8px; background: #fafbfc; }
+  .perm-row:last-child { margin-bottom: 0; }
+  .perm-info { flex: 1; min-width: 0; }
+  .perm-label { font-size: 13px; font-weight: 600; }
+  .perm-origin { font-size: 12px; color: #61666d; word-break: break-all; font-family: Consolas, Menlo, monospace; }
+  .perm-status { font-size: 12px; margin-top: 2px; }
+  .perm-status.ok { color: #14804a; }
+  .perm-status.warn { color: #b25e00; }
+  .perm-status.bad { color: #c93b3f; }
+  .btn { height: 32px; padding: 0 14px; border: 1px solid #d9dde1; border-radius: 8px; background: #fff; color: #18191c; font-family: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .btn:hover:not(:disabled) { border-color: #00aeec; color: #0086b3; }
+  .btn.primary { background: #00aeec; border-color: #00aeec; color: #fff; font-weight: 600; }
+  .btn.primary:hover:not(:disabled) { background: #0aa0d8; border-color: #0aa0d8; color: #fff; }
+  .btn:disabled { cursor: default; opacity: .55; }
+  .perm-row.granted .btn { background: #f2f8fc; border-color: #bfe6f7; color: #0b7fb0; opacity: 1; }
+  .empty { padding: 14px 4px; font-size: 13px; color: #9499a0; }
+  .hidden { display: none !important; }
+  .privacy ul { margin: 6px 0 10px; padding-left: 20px; }
+  .privacy li { margin: 4px 0; }
+  .privacy p { margin: 6px 0; }
+  code { padding: 1px 5px; border-radius: 4px; background: #f1f2f3; font-family: Consolas, Menlo, monospace; font-size: 12px; }
+  .perm-table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 12.5px; }
+  .perm-table th, .perm-table td { border: 1px solid #eceef1; padding: 7px 9px; text-align: left; vertical-align: top; }
+  .perm-table th { background: #fafbfc; font-weight: 600; white-space: nowrap; }
+  .footnote { font-size: 12px; color: #9499a0; text-align: center; margin-top: 18px; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <img src="icons/48.png" alt="">
+    <div>
+      <h1>B站字幕笔记</h1>
+      <p class="sub">授权管理与隐私说明 · v<span id="ver"></span></p>
+    </div>
+  </header>
+
+  <section class="card" id="permCard">
+    <h2>接口域名授权</h2>
+    <p class="desc">B 站接口、字幕/音频 CDN 与本机 localhost 已随扩展安装授权。下面是你填写在「AI 设置」「语音转写设置」里的第三方接口地址：需要你授权后扩展才能访问；未授权的域名不会发出请求。</p>
+    <div id="permList"></div>
+    <div id="permEmpty" class="empty hidden">还没有配置接口。<br>先在 B 站视频页右侧「AI 笔记」里填好接口地址并保存，再回到本页点「授权访问」。</div>
+    <p class="tip">授权完成后关闭本页，回到 B 站视频页重新点击「测试连接 / 生成笔记 / 转写」即可。授权可以随时在浏览器的扩展设置里收回。</p>
+  </section>
+
+  <section class="card privacy">
+    <h2>数据与隐私说明</h2>
+
+    <p><strong>本机保存的数据</strong>（仅存在于浏览器扩展存储 <code>chrome.storage.local</code>，卸载扩展或清除扩展数据即删除，不会发给扩展作者）：</p>
+    <ul>
+      <li>设置项，包括你填写的 API Key（明文保存，请勿在共享电脑上保存长期 Key）。</li>
+      <li>你手动截取的视频画面与备注。</li>
+      <li>字幕缓存与语音转写结果（按视频分开保存，避免重复扣费）。</li>
+    </ul>
+
+    <p><strong>数据会在以下情况离开本机</strong>（只在你主动操作时发生，扩展没有自有服务器，作者看不到这些数据）：</p>
+    <ul>
+      <li><strong>获取视频字幕</strong>：浏览器访问 <code>api.bilibili.com</code>（携带你当前 bilibili.com 的登录 Cookie）以及字幕文件所在的 B 站 CDN。</li>
+      <li><strong>生成 AI 笔记</strong>：当前视频的字幕文本会发送到你在「AI 设置」中填写的 OpenAI 兼容接口。若你填写并开启了视觉模型，且没有勾选「绝不上传截图」，你勾选「写入笔记」的截图也会发送给该视觉模型接口。</li>
+      <li><strong>语音转写</strong>：无字幕视频会把音频分段上传到你在「语音转写设置」中填写的 Whisper 兼容接口或 DeepSeek 语音识别接口；音频与转写结果由该服务商按其服务条款处理。</li>
+      <li><strong>导出</strong>：导出的 HTML / Markdown 文件只生成在本机。</li>
+    </ul>
+
+    <p><strong>我们不收集、不上传</strong>：没有使用统计、没有遥测、没有崩溃上报、没有广告，不提供视频下载功能，不向任何作者控制的服务器发送数据。</p>
+    <p><strong>风险提示</strong>：字幕、截图与音频会发送给你自行配置的第三方 AI / 转写服务，请自行确认其隐私政策与费用；如果不放心上传截图，请在设置中勾选「绝不上传截图」，或留空视觉模型（只使用你写的备注）。</p>
+  </section>
+
+  <section class="card">
+    <h2>权限说明</h2>
+    <table class="perm-table">
+      <thead><tr><th>权限</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td><code>storage</code> / <code>unlimitedStorage</code></td><td>在本机保存设置、截图、字幕与转写缓存；截图较大会超过默认存储配额。</td></tr>
+        <tr><td><code>offscreen</code></td><td>在后台页面里执行耗时较长的音频下载与分段语音转写，避免打断页面操作。</td></tr>
+        <tr><td><code>declarativeNetRequestWithHostAccess</code></td><td>请求 B 站音频 CDN 时补充 Referer 头（B 站音频防盗链要求），仅作用于扩展自身发往 B 站 CDN 的请求。</td></tr>
+        <tr><td>B 站域名 + localhost 的主机权限</td><td>获取字幕与视频音频；访问你在本机运行的 Ollama / faster-whisper 服务。</td></tr>
+        <tr><td>可选主机权限（按域名授权）</td><td>只访问你在设置中填写的 AI / 语音转写接口域名；不填写、不授权就不会访问。</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+<p class="footnote">扩展没有自有后端；所有设置与缓存都在本机浏览器中。</p>
+<script src="options.js"></script>
+</body>
+</html>

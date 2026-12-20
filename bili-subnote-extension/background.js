@@ -28,6 +28,130 @@ function normalizeDomain(host) {
   return h;
 }
 
+/* ============================================================
+ * AI / 转写接口域名：默认只授权 B 站与 localhost；
+ * 其它域名放在 optional_host_permissions 里，由用户点击时按需申请。
+ * ============================================================ */
+function originPatternOfUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.origin + '/*';
+  } catch (e) { return ''; }
+}
+
+// 与 manifest.host_permissions 对应的固定域名：安装即授权，不依赖 permissions.contains 的通配符判定
+const FIXED_HTTPS_DOMAINS = [
+  'hdslb.com', 'bilivideo.com', 'bilivideo.cn', 'akamaized.net',
+  'mountaintoys.cn', 'solseed.cn', 'szbdyd.com', 'biliapi.net',
+];
+
+function isFixedAllowedUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    const host = u.hostname.toLowerCase();
+    if (u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1')) return true;
+    if (u.protocol !== 'https:') return false;
+    if (host === 'api.bilibili.com') return true;
+    return FIXED_HTTPS_DOMAINS.some(function (d) { return host === d || host.endsWith('.' + d); });
+  } catch (e) { return false; }
+}
+
+function isFixedHostPattern(pattern) {
+  const base = String(pattern || '').replace(/\/\*$/, '');
+  return !!base && isFixedAllowedUrl(base);
+}
+
+function fixedPatternsOnly(patterns) {
+  return patterns.every(function (p) { return isFixedHostPattern(p); });
+}
+
+function nonFixedPatterns(patterns) {
+  return patterns.filter(function (p) { return !isFixedHostPattern(p); });
+}
+
+function normalizeOriginPatterns(list) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach(function (item) {
+    const s = String(item || '').trim();
+    if (!s) return;
+    let pat = '';
+    if (/^https?:\/\/[^/*]+\/\*$/i.test(s)) pat = s;
+    else pat = originPatternOfUrl(s);
+    if (!pat) return;
+    try {
+      const u = new URL(pat.replace(/\*$/, ''));
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+    } catch (e) { return; }
+    if (out.indexOf(pat) === -1) out.push(pat);
+  });
+  return out;
+}
+
+function permissionsContains(patterns) {
+  return new Promise(function (resolve) {
+    try {
+      if (!chrome.permissions || typeof chrome.permissions.contains !== 'function') { resolve(false); return; }
+      chrome.permissions.contains({ origins: patterns }, function (res) {
+        void chrome.runtime.lastError;
+        resolve(!!res);
+      });
+    } catch (e) { resolve(false); }
+  });
+}
+
+function permissionsRequest(patterns) {
+  return new Promise(function (resolve) {
+    try {
+      if (!chrome.permissions || typeof chrome.permissions.request !== 'function') {
+        resolve({ granted: false, error: '当前浏览器不支持可选权限申请' });
+        return;
+      }
+      chrome.permissions.request({ origins: patterns }, function (granted) {
+        const err = chrome.runtime.lastError;
+        resolve({ granted: !!granted && !err, error: err ? (err.message || String(err)) : '' });
+      });
+    } catch (e) {
+      resolve({ granted: false, error: String((e && e.message) || e) });
+    }
+  });
+}
+
+async function handleHostPermissionStatus(origins) {
+  const patterns = normalizeOriginPatterns(origins);
+  if (!patterns.length) return { granted: true, origins: [] };
+  const need = nonFixedPatterns(patterns);
+  if (!need.length) return { granted: true, origins: patterns };
+  return { granted: await permissionsContains(need), origins: patterns };
+}
+
+async function handleEnsureHostPermission(origins) {
+  const patterns = normalizeOriginPatterns(origins);
+  if (!patterns.length) return { granted: true, origins: [] };
+  const need = nonFixedPatterns(patterns);
+  if (!need.length) return { granted: true, origins: patterns };
+  if (await permissionsContains(need)) return { granted: true, origins: patterns };
+  const r = await permissionsRequest(need);
+  if (r.granted) return { granted: true, origins: patterns };
+  return { granted: false, origins: patterns, error: r.error || '用户未授权', needOptions: true };
+}
+
+function openOptionsPageSafe() {
+  try {
+    if (chrome.runtime && typeof chrome.runtime.openOptionsPage === 'function') {
+      chrome.runtime.openOptionsPage(function () { void chrome.runtime.lastError; });
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+try {
+  if (chrome.action && chrome.action.onClicked && typeof chrome.action.onClicked.addListener === 'function') {
+    chrome.action.onClicked.addListener(function () { openOptionsPageSafe(); });
+  }
+} catch (e) { /* ignore */ }
+
 function extractAudioHosts(urls) {
   const out = [];
   (Array.isArray(urls) ? urls : []).forEach(function (raw) {
@@ -173,6 +297,48 @@ async function handleAsrStart(msg, sender) {
   return { ok: true };
 }
 
+async function handleBgFetch(msg, sendResponse) {
+  const url = String(msg.url || '');
+  const pattern = originPatternOfUrl(url);
+  if (pattern && !isFixedHostPattern(pattern) && !(await permissionsContains([pattern]))) {
+    let host = '';
+    try { host = new URL(url).host; } catch (e) { /* ignore */ }
+    sendResponse({
+      ok: false,
+      status: 0,
+      code: 'NO_HOST_PERMISSION',
+      origin: pattern,
+      error: '尚未授权访问 ' + (host || '该接口') + '：请到扩展的「授权与隐私设置」里授权后重试',
+    });
+    return;
+  }
+  const timeout = Math.min(Math.max(Number(msg.timeout) || 60000, 1000), 280000);
+  const ctrl = new AbortController();
+  const timer = setTimeout(function () { ctrl.abort(); }, timeout);
+  const method = String(msg.method || 'GET').toUpperCase();
+  try {
+    const r = await fetch(url, {
+      method: method,
+      headers: msg.headers || {},
+      body: method === 'GET' || method === 'HEAD' ? undefined : msg.data,
+      credentials: msg.credentials ? 'include' : 'omit',
+      signal: ctrl.signal,
+      redirect: 'follow',
+    });
+    const text = await r.text();
+    sendResponse({ ok: true, status: r.status, text: text });
+  } catch (e) {
+    const aborted = e && (e.name === 'AbortError' || String(e).indexOf('aborted') !== -1);
+    sendResponse({
+      ok: false,
+      status: 0,
+      error: aborted ? '请求超时' : String((e && e.message) || e || '网络请求失败'),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (!msg || typeof msg !== 'object') return;
 
@@ -183,36 +349,30 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       sendResponse({ ok: false, status: 0, error: '仅支持 http/https 地址' });
       return;
     }
-
-    const timeout = Math.min(Math.max(Number(msg.timeout) || 60000, 1000), 280000);
-    const ctrl = new AbortController();
-    const timer = setTimeout(function () { ctrl.abort(); }, timeout);
-    const method = String(msg.method || 'GET').toUpperCase();
-
-    fetch(url, {
-      method: method,
-      headers: msg.headers || {},
-      body: method === 'GET' || method === 'HEAD' ? undefined : msg.data,
-      credentials: msg.credentials ? 'include' : 'omit',
-      signal: ctrl.signal,
-      redirect: 'follow',
-    })
-      .then(async function (r) {
-        const text = await r.text();
-        sendResponse({ ok: true, status: r.status, text: text });
-      })
-      .catch(function (e) {
-        const aborted = e && (e.name === 'AbortError' || String(e).indexOf('aborted') !== -1);
-        sendResponse({
-          ok: false,
-          status: 0,
-          error: aborted ? '请求超时' : String((e && e.message) || e || '网络请求失败'),
-        });
-      })
-      .finally(function () {
-        clearTimeout(timer);
-      });
+    handleBgFetch(msg, sendResponse);
     return true;
+  }
+
+  if (msg.type === 'hostPermissionStatus') {
+    if (!sender || sender.id !== chrome.runtime.id) return;
+    handleHostPermissionStatus(msg.origins).then(function (r) { sendResponse(r); }, function (e) {
+      sendResponse({ granted: false, error: String((e && e.message) || e) });
+    });
+    return true;
+  }
+
+  if (msg.type === 'ensureHostPermission') {
+    if (!sender || sender.id !== chrome.runtime.id) return;
+    handleEnsureHostPermission(msg.origins).then(function (r) { sendResponse(r); }, function (e) {
+      sendResponse({ granted: false, error: String((e && e.message) || e), needOptions: true });
+    });
+    return true;
+  }
+
+  if (msg.type === 'openOptionsPage') {
+    if (!sender || sender.id !== chrome.runtime.id) return;
+    sendResponse({ ok: openOptionsPageSafe() });
+    return;
   }
 
   if (msg.type === 'asrStart') {

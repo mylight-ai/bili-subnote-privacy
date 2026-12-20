@@ -14,6 +14,8 @@
    * ============================================================ */
   const CFG_KEY = 'bili_subnote_ai_cfg_v1';
   const PANEL_KEY = 'bili_subnote_panel_open_v1';
+  const PRIVACY_KEY = 'bili_subnote_privacy_consent_v1';
+  const ASR_CONSENT_KEY = 'bili_subnote_asr_origins_v1';
 
   const MIXIN_KEY_ENC_TAB = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
@@ -92,6 +94,29 @@
     ].join('\n'),
     custom: '',
   };
+
+  /* ============================================================
+   * 服务商预设（自动填接口地址与常用模型；API Key 仍由用户填写）
+   * ============================================================ */
+  const AI_PROVIDERS = [
+    { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', aliases: ['https://api.deepseek.com'], models: ['deepseek-chat', 'deepseek-reasoner'], keyHint: 'sk-...' },
+    { id: 'qwen', label: '通义千问（阿里云百炼）', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', models: ['qwen-plus', 'qwen-turbo', 'qwen-max'], keyHint: 'sk-...' },
+    { id: 'zhipu', label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', models: ['glm-4-flash', 'glm-4-plus', 'glm-4-air'], keyHint: 'API Key' },
+    { id: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'openai/gpt-oss-120b'], keyHint: 'gsk_...' },
+    { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', models: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'], keyHint: 'sk-...' },
+    { id: 'siliconflow', label: '硅基流动 SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-72B-Instruct', 'deepseek-ai/DeepSeek-R1'], keyHint: 'sk-...' },
+    { id: 'ollama', label: 'Ollama（本机）', baseUrl: 'http://localhost:11434/v1', aliases: ['http://127.0.0.1:11434/v1'], models: ['qwen2.5:7b', 'llama3.1:8b', 'deepseek-r1:7b'], keyHint: '本地服务可留空' },
+    { id: 'custom', label: '自定义接口（OpenAI 兼容）', baseUrl: '', models: [], keyHint: '按服务商提示填写' },
+  ];
+
+  const ASR_PRESETS = [
+    { id: 'deepseek', label: 'DeepSeek 语音识别（自动识别语种，估算时间轴）', type: 'deepseek', baseUrl: 'https://api.deepseek.com', model: '', keyHint: 'DeepSeek API Key（sk-...）' },
+    { id: 'groq', label: 'Groq Whisper（有免费额度，句级时间戳）', type: 'whisper', baseUrl: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo', keyHint: 'gsk_...' },
+    { id: 'openai', label: 'OpenAI Whisper（句级时间戳）', type: 'whisper', baseUrl: 'https://api.openai.com/v1', model: 'whisper-1', keyHint: 'sk-...' },
+    { id: 'siliconflow', label: '硅基流动 SenseVoice（句级时间戳）', type: 'whisper', baseUrl: 'https://api.siliconflow.cn/v1', model: 'FunAudioLLM/SenseVoiceSmall', keyHint: 'sk-...' },
+    { id: 'local', label: '本地 faster-whisper / whisper.cpp（无需 Key）', type: 'whisper', baseUrl: 'http://localhost:8000/v1', aliases: ['http://127.0.0.1:8080/v1'], model: 'whisper-large-v3-turbo', keyHint: '本地服务可留空' },
+    { id: 'custom', label: '自定义接口', type: '', baseUrl: '', model: '', keyHint: '按服务商提示填写' },
+  ];
 
   /* ============================================================
    * 小工具
@@ -260,6 +285,87 @@
   }
 
   /* ============================================================
+   * AI / 转写接口域名授权（optional_host_permissions 按域名申请）
+   * 默认只授权 B 站与 localhost；其余接口域名需在点击时授权，
+   * 若浏览器弹窗不可用（手势丢失或拒绝），引导到选项页手动授权。
+   * ============================================================ */
+  function originPatternOf(urlStr) {
+    try {
+      const u = new URL(String(urlStr || '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return u.origin + '/*';
+    } catch (e) { return ''; }
+  }
+
+  function hostOfUrl(urlStr) {
+    try { return new URL(String(urlStr || '').trim()).host; } catch (e) { return String(urlStr || '').slice(0, 60); }
+  }
+
+  function collectCfgOrigins(cfg, scope) {
+    const out = [];
+    function add(u) {
+      const p = originPatternOf(u);
+      if (p && out.indexOf(p) === -1) out.push(p);
+    }
+    if (!cfg) return out;
+    if (scope === 'asr') { add(cfg.asrBaseUrl); return out; }
+    add(cfg.baseUrl);
+    if (scope === 'notes' && typeof hasVisionCfg === 'function' && hasVisionCfg(cfg)) {
+      add((cfg.visionBaseUrl || '').trim() || cfg.baseUrl);
+    }
+    return out;
+  }
+
+  function ensureHostAccess(origins) {
+    return new Promise(function (resolve) {
+      const list = (origins || []).filter(Boolean);
+      if (!list.length) { resolve({ granted: true, origins: [] }); return; }
+      if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+        resolve({ granted: true, origins: list });
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage({ type: 'hostPermissionStatus', origins: list }, function (st) {
+          const err1 = chrome.runtime && chrome.runtime.lastError;
+          if (!err1 && st && st.granted) { resolve({ granted: true, origins: list }); return; }
+          try {
+            chrome.runtime.sendMessage({ type: 'ensureHostPermission', origins: list }, function (r) {
+              const err2 = chrome.runtime && chrome.runtime.lastError;
+              if (!err2 && r && r.granted) { resolve({ granted: true, origins: list }); return; }
+              resolve({ granted: false, origins: list, error: (r && r.error) || (err2 && err2.message) || '' });
+            });
+          } catch (e) { resolve({ granted: false, origins: list, error: String((e && e.message) || e) }); }
+        });
+      } catch (e) {
+        resolve({ granted: false, origins: list, error: String((e && e.message) || e) });
+      }
+    });
+  }
+
+  function openOptionsPageFromPanel() {
+    try {
+      chrome.runtime.sendMessage({ type: 'openOptionsPage' }, function () { void (chrome.runtime && chrome.runtime.lastError); });
+    } catch (e) { /* ignore */ }
+  }
+
+  function promptHostPermission(origins) {
+    const patterns = (origins || []).filter(Boolean);
+    const hosts = patterns.map(function (p) { return p.replace(/^https?:\/\//, '').replace(/\/\*$/, ''); });
+    const html = '<p>扩展需要你授权访问下面的接口域名才能继续：</p>' +
+      '<ul class="modal-list">' + hosts.map(function (h) { return '<li><code>' + esc(h) + '</code></li>'; }).join('') + '</ul>' +
+      '<p>点「打开授权页」后，在授权页里点对应接口的「授权访问」并选择允许；完成后关闭授权页，回到这个视频页重新点击刚才的按钮即可。</p>';
+    return openModal({
+      title: '需要授权访问 AI 接口',
+      html: html,
+      confirmText: '打开授权页',
+      cancelText: '稍后再说',
+    }).then(function (ok) {
+      if (ok) openOptionsPageFromPanel();
+      return ok;
+    });
+  }
+
+  /* ============================================================
    * B 站接口：WBI 签名 + 字幕轨
    * ============================================================ */
   async function getWbiKeys() {
@@ -344,6 +450,7 @@
   const state = {
     hrefKey: '',
     bvid: '',
+    privacyAccepted: false,
     cid: 0,
     aid: 0,
     page: 1,
@@ -525,6 +632,26 @@
   .shot-fig, figure.shot { display: block; margin: 9px 0; }
   .shot-img { display: block; max-width: 100%; border-radius: 8px; border: 1px solid #e3e5e7; background: #f6f7f8; cursor: pointer; }
   .shot-cap { display: block; margin-top: 4px; font-size: 12px; line-height: 1.5; color: #61666d; }
+  .linkbtn { display: inline-block; margin: 0 0 8px; padding: 0; border: none; background: none; color: #00aeec; font-family: inherit; font-size: 11px; line-height: 1.6; cursor: pointer; text-align: left; }
+  .linkbtn:hover { text-decoration: underline; }
+  .modal-mask {
+    position: fixed; inset: 0; z-index: 2147483010; display: flex; align-items: center; justify-content: center;
+    padding: 18px; background: rgba(24, 25, 28, 0.48);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .modal-mask.hidden { display: none !important; }
+  .modal-card {
+    width: 364px; max-width: 92vw; max-height: 84vh; overflow-y: auto; padding: 16px 16px 14px;
+    border-radius: 12px; background: #fff; color: #18191c; font-size: 12.5px; line-height: 1.7;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.26); text-align: left; white-space: normal;
+  }
+  .modal-card h3 { margin: 0 0 8px; font-size: 15px; font-weight: 700; color: #18191c; }
+  .modal-list { margin: 6px 0 8px; padding-left: 18px; }
+  .modal-list li { margin: 4px 0; }
+  .modal-body p { margin: 6px 0; }
+  .modal-body code { padding: 1px 5px; border-radius: 4px; background: #f1f2f3; font-family: Consolas, Menlo, monospace; font-size: 11.5px; word-break: break-all; }
+  .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .modal-actions .btn { height: 30px; }
 </style>
 
 <button id="fab" class="fab" type="button" title="打开字幕侧栏">字幕 · AI</button>
@@ -574,6 +701,11 @@
     <div class="notes-scroll">
       <details id="aiBox" class="ai-settings" open>
         <summary>AI 设置（OpenAI 兼容接口）</summary>
+        <div class="fld">
+          <label for="cfgProvider">服务商预设（自动填写地址与模型）</label>
+          <select id="cfgProvider"></select>
+          <div class="hint">选预设会自动填入接口地址和常用模型；切换服务商后请确认 API Key 属于该服务商。也可以直接选「自定义接口」手动填写。</div>
+        </div>
         <div class="fld">
           <label for="cfgBase">接口地址 Base URL</label>
           <input id="cfgBase" type="text" list="presetList" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false">
@@ -646,10 +778,16 @@
           <button class="btn" id="cfgTest" type="button">测试连接</button>
           <span id="cfgStatus" class="status" style="flex:1;min-width:0;word-break:break-all"></span>
         </div>
+        <button class="linkbtn" id="openOptions" type="button">授权与隐私设置（管理 AI 接口域名授权、查看数据说明）</button>
       </details>
 
       <details id="asrBox" class="ai-settings">
         <summary>语音转写设置（Whisper 兼容 / DeepSeek，无字幕视频用）</summary>
+        <div class="fld">
+          <label for="cfgAsrPreset">转写服务商预设</label>
+          <select id="cfgAsrPreset"></select>
+          <div class="hint">选预设会自动填入转写接口类型、地址和模型；仍需填写对应服务商的 API Key（本地服务可留空）。</div>
+        </div>
         <div class="fld">
           <label for="cfgAsrType">转写接口类型</label>
           <select id="cfgAsrType">
@@ -711,6 +849,35 @@
       <button class="btn" id="plainHtml" type="button" disabled title="不调用 AI，直接用当前字幕和截图生成图文稿">图文稿 HTML</button>
     </div>
   </section>
+
+  <div id="onboard" class="modal-mask hidden">
+    <div class="modal-card">
+      <h3>使用前，请了解这些数据怎么用</h3>
+      <ul class="modal-list">
+        <li><b>只保存在本机</b>：设置、API Key、截图与字幕缓存存在浏览器扩展存储里，卸载即清除；扩展没有自有服务器，不会把这些数据发给作者。</li>
+        <li><b>获取字幕</b>：向 api.bilibili.com 请求，并带上你当前 bilibili.com 的登录状态（Cookie 只用在浏览器内）。</li>
+        <li><b>AI 笔记与视觉读图</b>：字幕文本（以及你开启视觉模型后勾选的截图）会发送到你在设置里填写的 AI 接口地址。</li>
+        <li><b>语音转写</b>：无字幕视频会把音频分段上传到你配置的转写接口，可能消耗该服务额度。</li>
+        <li><b>不收集遥测</b>，不提供视频下载；不放心时可留空视觉模型，或勾选「绝不上传截图」。</li>
+      </ul>
+      <div class="modal-actions">
+        <button class="btn" id="onboardPrivacy" type="button">授权与隐私说明</button>
+        <button class="btn" id="onboardDecline" type="button">暂不使用</button>
+        <button class="btn primary" id="onboardAgree" type="button">同意并开始使用</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modalMask" class="modal-mask hidden">
+    <div class="modal-card">
+      <h3 id="modalTitle"></h3>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-actions">
+        <button class="btn" id="modalCancel" type="button">取消</button>
+        <button class="btn primary" id="modalConfirm" type="button">确定</button>
+      </div>
+    </div>
+  </div>
 </aside>
 <div id="toast" class="toast hidden"></div>
 `;
@@ -737,6 +904,8 @@
   const clearShotsBtn = qs('#clearShotsBtn');
   const toastEl = qs('#toast');
   const aiBoxEl = qs('#aiBox');
+  const cfgProviderEl = qs('#cfgProvider');
+  const modelListEl = qs('#modelList');
   const cfgBaseEl = qs('#cfgBase');
   const cfgKeyEl = qs('#cfgKey');
   const cfgModelEl = qs('#cfgModel');
@@ -750,6 +919,7 @@
   const cfgNoUploadEl = qs('#cfgNoUpload');
   const vFieldsWrapEl = qs('#vFieldsWrap');
   const asrBoxEl = qs('#asrBox');
+  const cfgAsrPresetEl = qs('#cfgAsrPreset');
   const cfgAsrTypeEl = qs('#cfgAsrType');
   const cfgAsrBaseEl = qs('#cfgAsrBase');
   const cfgAsrKeyEl = qs('#cfgAsrKey');
@@ -769,6 +939,41 @@
   const plainHtmlBtn = qs('#plainHtml');
   const exportBtns = Array.from(shadow.querySelectorAll('[data-export]'));
   const tabBtns = Array.from(shadow.querySelectorAll('.tab'));
+  const onboardEl = qs('#onboard');
+  const onboardAgreeBtn = qs('#onboardAgree');
+  const onboardDeclineBtn = qs('#onboardDecline');
+  const onboardPrivacyBtn = qs('#onboardPrivacy');
+  const modalMaskEl = qs('#modalMask');
+  const modalTitleEl = qs('#modalTitle');
+  const modalBodyEl = qs('#modalBody');
+  const modalCancelEl = qs('#modalCancel');
+  const modalConfirmEl = qs('#modalConfirm');
+  const openOptionsBtn = qs('#openOptions');
+
+  let modalResolver = null;
+
+  function openModal(opts) {
+    opts = opts || {};
+    if (!modalMaskEl) return Promise.resolve(false);
+    if (modalResolver) { const old = modalResolver; modalResolver = null; old(false); }
+    modalTitleEl.textContent = opts.title || '';
+    modalBodyEl.innerHTML = opts.html || '';
+    modalCancelEl.textContent = opts.cancelText || '取消';
+    modalConfirmEl.textContent = opts.confirmText || '确定';
+    modalMaskEl.classList.remove('hidden');
+    return new Promise(function (resolve) { modalResolver = resolve; });
+  }
+
+  function closeModal(result) {
+    if (modalMaskEl) modalMaskEl.classList.add('hidden');
+    const r = modalResolver;
+    modalResolver = null;
+    if (r) r(!!result);
+  }
+
+  function isModalOpen() {
+    return !!(modalMaskEl && !modalMaskEl.classList.contains('hidden'));
+  }
 
   /* ============================================================
    * 播放器 & 时间同步
@@ -1267,6 +1472,38 @@
     focusAsrCta();
   }
 
+  // 首次向某个转写接口上传音频前，先做一次明确的数据说明与同意（按接口域名记录）
+  async function ensureAsrUploadConsent(cfg) {
+    const origin = originPatternOf(cfg.asrBaseUrl) || hostOfUrl(cfg.asrBaseUrl);
+    let accepted = [];
+    try {
+      const store = await storageGet([ASR_CONSENT_KEY]);
+      accepted = Array.isArray(store[ASR_CONSENT_KEY]) ? store[ASR_CONSENT_KEY] : [];
+    } catch (e) { accepted = []; }
+    if (accepted.indexOf(origin) !== -1) return true;
+
+    const host = hostOfUrl(cfg.asrBaseUrl);
+    const ok = await openModal({
+      title: '语音转写数据说明',
+      html: '<p>开始转写会把当前视频的音频<strong>分段上传</strong>到你在「语音转写设置」里填写的接口：</p>' +
+        '<p><code>' + esc(cfg.asrBaseUrl) + '</code></p>' +
+        '<ul class="modal-list">' +
+        '<li>音频会离开本机，由该服务商（<b>' + esc(host) + '</b>）按其服务条款处理，可能消耗你的额度或产生费用。</li>' +
+        '<li>转写后的带时间戳字幕只保存在本机这个扩展的存储里，不会发给扩展作者。</li>' +
+        '<li>如不希望上传音频，可以取消；原生字幕、手截帧和图文稿导出仍可正常使用。</li>' +
+        '</ul>',
+      confirmText: '同意并开始转写',
+      cancelText: '取消',
+    });
+    if (!ok) return false;
+    const next = accepted.slice();
+    if (next.indexOf(origin) === -1) next.push(origin);
+    const obj = {};
+    obj[ASR_CONSENT_KEY] = next;
+    await storageSet(obj);
+    return true;
+  }
+
   async function startAsr() {
     if (state.asrRunning) return;
     state.asrError = '';
@@ -1291,6 +1528,22 @@
     }
     saveCfg(cfg);
     state.cfg = cfg;
+
+    // 首次向某个转写接口上传音频：先说明并征得同意；再确认该接口域名已授权
+    const consented = await ensureAsrUploadConsent(cfg);
+    if (!consented) {
+      setSubStatus('已取消语音转写（未上传任何音频）');
+      return;
+    }
+    const asrOrigins = collectCfgOrigins(cfg, 'asr');
+    const asrPerm = await ensureHostAccess(asrOrigins);
+    if (!asrPerm.granted) {
+      const permMsg = '尚未授权访问转写接口域名：' + hostOfUrl(cfg.asrBaseUrl) + '，请按提示授权后重试';
+      state.asrError = permMsg;
+      setSubStatus(permMsg, true);
+      promptHostPermission(asrOrigins);
+      return;
+    }
 
     const jobId = 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     state.asrRunning = true;
@@ -2104,6 +2357,118 @@
     setNotesButtons();
   }
 
+  /* ---------- 服务商预设：下拉填充与回显 ---------- */
+  function normalizeUrlForCompare(u) {
+    return String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+  }
+
+  function findAiProvider(baseUrl) {
+    const v = normalizeUrlForCompare(baseUrl);
+    if (!v) return null;
+    for (let i = 0; i < AI_PROVIDERS.length; i++) {
+      const p = AI_PROVIDERS[i];
+      if (p.id === 'custom' || !p.baseUrl) continue;
+      const cands = [p.baseUrl].concat(p.aliases || []);
+      for (let j = 0; j < cands.length; j++) {
+        if (normalizeUrlForCompare(cands[j]) === v) return p;
+      }
+    }
+    return null;
+  }
+
+  function findAsrPreset(type, baseUrl) {
+    const v = normalizeUrlForCompare(baseUrl);
+    if (!v) return null;
+    if (type === 'deepseek') {
+      return /^https?:\/\/api\.deepseek\.com(\/|$)/i.test(v) ? ASR_PRESETS[0] : null;
+    }
+    for (let i = 0; i < ASR_PRESETS.length; i++) {
+      const p = ASR_PRESETS[i];
+      if (p.type !== 'whisper') continue;
+      const cands = [p.baseUrl].concat(p.aliases || []);
+      for (let j = 0; j < cands.length; j++) {
+        if (normalizeUrlForCompare(cands[j]) === v) return p;
+      }
+    }
+    return null;
+  }
+
+  function initProviderSelects() {
+    if (cfgProviderEl) {
+      cfgProviderEl.innerHTML = AI_PROVIDERS.map(function (p) {
+        return '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>';
+      }).join('');
+    }
+    if (cfgAsrPresetEl) {
+      cfgAsrPresetEl.innerHTML = ASR_PRESETS.map(function (p) {
+        return '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>';
+      }).join('');
+    }
+  }
+
+  function populateDatalist(el, values) {
+    if (!el) return;
+    el.innerHTML = (values || []).map(function (v) {
+      return '<option value="' + esc(v) + '"></option>';
+    }).join('');
+  }
+
+  // 根据接口地址回显服务商下拉，并更新模型候选 / 输入提示；不改动用户已填的地址与模型
+  function syncAiProviderFromForm() {
+    if (!cfgProviderEl) return;
+    const p = findAiProvider(cfgBaseEl.value);
+    cfgProviderEl.value = p ? p.id : 'custom';
+    populateDatalist(modelListEl, p ? p.models : []);
+    cfgBaseEl.placeholder = (p && p.id !== 'custom' && p.baseUrl) || 'https://api.example.com/v1';
+    if (cfgKeyEl) cfgKeyEl.placeholder = (p && p.keyHint) || '按服务商提示填写';
+    if (cfgModelEl) cfgModelEl.placeholder = (p && p.models && p.models[0]) || '模型名';
+  }
+
+  function applyAiPreset(id) {
+    const p = AI_PROVIDERS.filter(function (x) { return x.id === id; })[0];
+    if (!p) return;
+    if (p.id === 'custom') {
+      // 保持用户已填内容，只把下拉切回自定义，等用户手动修改地址后再自动识别
+      cfgProviderEl.value = 'custom';
+      populateDatalist(modelListEl, []);
+      cfgBaseEl.placeholder = 'https://api.example.com/v1';
+      if (cfgKeyEl) cfgKeyEl.placeholder = '按服务商提示填写';
+      if (cfgModelEl) cfgModelEl.placeholder = '模型名';
+      setCfgStatus('已切换为自定义接口：请手动填写接口地址与模型');
+      return;
+    }
+    cfgBaseEl.value = p.baseUrl;
+    cfgModelEl.value = p.models[0] || '';
+    syncAiProviderFromForm();
+    setCfgStatus('已填入「' + p.label + '」预设，请确认 API Key 属于该服务商后保存');
+  }
+
+  function syncAsrPresetFromForm() {
+    if (!cfgAsrPresetEl) return;
+    const type = cfgAsrTypeEl && cfgAsrTypeEl.value === 'deepseek' ? 'deepseek' : 'whisper';
+    const p = findAsrPreset(type, cfgAsrBaseEl ? cfgAsrBaseEl.value : '');
+    cfgAsrPresetEl.value = p ? p.id : 'custom';
+  }
+
+  function applyAsrPreset(id) {
+    const p = ASR_PRESETS.filter(function (x) { return x.id === id; })[0];
+    if (!p) return;
+    if (p.id === 'custom') {
+      syncAsrTypeUi();
+      setCfgStatus('已切换为自定义转写接口：请手动填写类型、地址与模型');
+      return;
+    }
+    cfgAsrTypeEl.value = p.type;
+    cfgAsrBaseEl.value = p.baseUrl;
+    if (p.type === 'whisper' && p.model) cfgAsrModelEl.value = p.model;
+    // DeepSeek 转写与文本模型共用 DeepSeek Key：转写 Key 留空时顺手复用
+    if (p.type === 'deepseek' && !cfgAsrKeyEl.value.trim() && cfgKeyEl.value.trim()) {
+      cfgAsrKeyEl.value = cfgKeyEl.value.trim();
+    }
+    syncAsrTypeUi();
+    setCfgStatus('已填入「' + p.label + '」预设，请填写 API Key 后保存');
+  }
+
   function readCfgFromForm() {
     return {
       baseUrl: cfgBaseEl.value.trim(),
@@ -2142,6 +2507,7 @@
     cfgAsrKeyEl.value = cfg.asrApiKey || '';
     cfgAsrModelEl.value = cfg.asrModel || '';
     cfgAsrLangEl.value = cfg.asrLang === 'en' || cfg.asrLang === 'auto' ? cfg.asrLang : 'zh';
+    syncAiProviderFromForm();
     syncAsrTypeUi();
   }
 
@@ -2149,8 +2515,10 @@
     const isDs = cfgAsrTypeEl && cfgAsrTypeEl.value === 'deepseek';
     if (asrModelFldEl) asrModelFldEl.style.display = isDs ? 'none' : '';
     if (asrLangFldEl) asrLangFldEl.style.display = isDs ? 'none' : '';
-    if (cfgAsrBaseEl) cfgAsrBaseEl.placeholder = isDs ? 'https://api.deepseek.com' : 'https://api.groq.com/openai/v1';
-    if (cfgAsrKeyEl) cfgAsrKeyEl.placeholder = isDs ? 'DeepSeek API Key（sk-...）' : 'gsk_... / sk-...';
+    const p = findAsrPreset(isDs ? 'deepseek' : 'whisper', cfgAsrBaseEl ? cfgAsrBaseEl.value : '');
+    if (cfgAsrBaseEl) cfgAsrBaseEl.placeholder = (p && p.baseUrl) || (isDs ? 'https://api.deepseek.com' : 'https://api.groq.com/openai/v1');
+    if (cfgAsrKeyEl) cfgAsrKeyEl.placeholder = (p && p.keyHint) || (isDs ? 'DeepSeek API Key（sk-...）' : 'gsk_... / sk-...');
+    syncAsrPresetFromForm();
   }
 
   function validateCfg(cfg) {
@@ -2337,6 +2705,13 @@
     saveCfg(cfg);
     const bad = validateCfg(cfg);
     if (bad) { setNoteStatus(bad, true); cfgBaseEl.focus(); return; }
+    const permOrigins = collectCfgOrigins(cfg, 'notes');
+    const perm = await ensureHostAccess(permOrigins);
+    if (!perm.granted) {
+      setNoteStatus('尚未授权访问 AI 接口域名，请按提示授权后重试', true);
+      promptHostPermission(permOrigins);
+      return;
+    }
     const genKey = state.hrefKey;
     const genToken = ++notesGenToken;
     const isStale = function () { return genToken !== notesGenToken || state.hrefKey !== genKey; };
@@ -2441,6 +2816,13 @@
     const cfg = readCfgFromForm();
     const bad = validateCfg(cfg);
     if (bad) { setCfgStatus(bad, true); return; }
+    const origins = collectCfgOrigins(cfg, 'ai');
+    const perm = await ensureHostAccess(origins);
+    if (!perm.granted) {
+      setCfgStatus('尚未授权访问接口域名，请按提示授权后重试', true);
+      promptHostPermission(origins);
+      return;
+    }
     cfgTestBtn.disabled = true;
     setCfgStatus('测试中…');
     try {
@@ -2456,9 +2838,16 @@
   /* ============================================================
    * 面板 / Tab
    * ============================================================ */
+  function syncOnboard() {
+    if (!onboardEl) return;
+    const show = !state.privacyAccepted && !panelEl.classList.contains('hidden');
+    onboardEl.classList.toggle('hidden', !show);
+  }
+
   function setPanelOpen(open, silent) {
     panelEl.classList.toggle('hidden', !open);
     fabEl.classList.toggle('hidden', open);
+    syncOnboard();
     if (!silent) {
       panelPref = open ? '1' : '0';
       const obj = {};
@@ -2488,6 +2877,27 @@
    * ============================================================ */
   fabEl.addEventListener('click', function () { setPanelOpen(true); });
   closeBtn.addEventListener('click', function () { setPanelOpen(false); });
+
+  if (onboardAgreeBtn) {
+    onboardAgreeBtn.addEventListener('click', function () {
+      state.privacyAccepted = true;
+      const obj = {};
+      obj[PRIVACY_KEY] = '1';
+      storageSet(obj);
+      syncOnboard();
+    });
+  }
+  if (onboardDeclineBtn) {
+    onboardDeclineBtn.addEventListener('click', function () { setPanelOpen(false); });
+  }
+  if (onboardPrivacyBtn) {
+    onboardPrivacyBtn.addEventListener('click', function () { openOptionsPageFromPanel(); });
+  }
+  if (openOptionsBtn) {
+    openOptionsBtn.addEventListener('click', function () { openOptionsPageFromPanel(); });
+  }
+  if (modalCancelEl) modalCancelEl.addEventListener('click', function () { closeModal(false); });
+  if (modalConfirmEl) modalConfirmEl.addEventListener('click', function () { closeModal(true); });
 
   tabBtns.forEach(function (btn) {
     btn.addEventListener('click', function () { switchTab(btn.dataset.tab); });
@@ -2599,6 +3009,15 @@
     vFieldsWrapEl.style.display = cfgVModelEl.value.trim() ? '' : 'none';
   });
 
+  if (cfgProviderEl) {
+    cfgProviderEl.addEventListener('change', function () { applyAiPreset(cfgProviderEl.value); });
+  }
+  if (cfgBaseEl) cfgBaseEl.addEventListener('input', syncAiProviderFromForm);
+  if (cfgAsrPresetEl) {
+    cfgAsrPresetEl.addEventListener('change', function () { applyAsrPreset(cfgAsrPresetEl.value); });
+  }
+  if (cfgAsrBaseEl) cfgAsrBaseEl.addEventListener('input', syncAsrPresetFromForm);
+
   if (cfgAsrTypeEl) {
     cfgAsrTypeEl.addEventListener('change', function () {
       if (cfgAsrTypeEl.value === 'deepseek') {
@@ -2667,7 +3086,13 @@
 
   // 全局快捷键 Alt+S：截当前帧（全屏时面板不可见，但截图会存入）
   document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && isModalOpen()) {
+      e.preventDefault();
+      closeModal(false);
+      return;
+    }
     if (!(e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 's' || e.key === 'S' || e.code === 'KeyS'))) return;
+    if (isModalOpen() || (onboardEl && !onboardEl.classList.contains('hidden'))) return;
     if (!getHrefKey()) return;
     const t = e.target;
     const tag = t && t.tagName ? String(t.tagName).toUpperCase() : '';
@@ -2704,9 +3129,11 @@
   let watcherTimer = null;
 
   async function bootstrap() {
+    initProviderSelects();
     let store = {};
-    try { store = await storageGet([CFG_KEY, PANEL_KEY]); } catch (e) { store = {}; }
+    try { store = await storageGet([CFG_KEY, PANEL_KEY, PRIVACY_KEY]); } catch (e) { store = {}; }
     state.cfg = Object.assign({}, DEFAULT_CFG, store[CFG_KEY] || {});
+    state.privacyAccepted = store[PRIVACY_KEY] === '1';
     panelPref = store[PANEL_KEY] === undefined ? null : store[PANEL_KEY];
     applyCfgToForm(state.cfg);
     if (state.cfg.apiKey) aiBoxEl.open = false;
