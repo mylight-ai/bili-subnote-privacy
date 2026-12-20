@@ -121,6 +121,15 @@
     custom: '',
   };
 
+  const STYLE_HINTS = {
+    outline: '按内容分章节展开要点，每条带 [mm:ss] 时间戳',
+    timeline: '约每分钟一行的时间轴表格，适合快速回顾',
+    brief: '一句话总结 + 5-10 条核心要点',
+    qa: '按「问题 / 回答」整理成问答卡片，适合自测复习',
+    terms: '核心术语表格 + 考点与易错点',
+    custom: '使用下方自定义提示词生成（内容和风格一起保存在本机）',
+  };
+
   const NOTE_REWRITE_MODES = {
     shorter: {
       verb: '精简',
@@ -550,6 +559,7 @@
   let asrAttentionTimer = null;
   let toastTimer = null;
   let notesGenToken = 0;
+  let cfgAutoSaveTimer = null;
   let panelPref = null; // '1' | '0' | null（未设置）
 
   /* ============================================================
@@ -777,10 +787,15 @@
   .linkbtn:hover { text-decoration: underline; }
 
   /* ---------- 笔记工作台 ---------- */
-  .notes-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-  .notes-bar .btn.primary { height: 32px; padding: 0 14px; flex: none; }
-  .notes-bar .status { flex: 1; min-width: 0; word-break: break-all; }
-  #editNote { flex: none; height: 28px; }
+  .gen-panel { margin: 0 0 10px; padding: 10px 12px 9px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-soft); }
+  .gen-panel .fld { margin: 0 0 8px; }
+  .gen-panel .fld textarea { min-height: 72px; }
+  .notes-bar { display: flex; align-items: center; gap: 8px; margin: 0; }
+  .notes-bar .btn.primary { height: 32px; padding: 0 16px; flex: none; }
+  #editNote { flex: none; height: 30px; }
+  .note-status { margin: 8px 0 0; font-size: 11.5px; line-height: 1.55; color: var(--text-3); word-break: break-all; }
+  .note-status:empty { display: none; }
+  .note-status.err { color: var(--danger); }
   .note-hist { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 11px; color: var(--text-3); }
   .note-hist label { flex: none; }
   .note-hist select {
@@ -968,21 +983,6 @@
             <option value="Qwen/Qwen2.5-7B-Instruct"></option>
           </datalist>
         </div>
-        <div class="fld">
-          <label for="cfgStyle">笔记风格</label>
-          <select id="cfgStyle">
-            <option value="outline">课程大纲（分章节 + 时间戳）</option>
-            <option value="timeline">时间轴速览（每分钟一条）</option>
-            <option value="brief">精简要点</option>
-            <option value="qa">问答卡片（Q&amp;A + 时间戳）</option>
-            <option value="terms">术语与考点（表格 + 易错点）</option>
-            <option value="custom">自定义提示词</option>
-          </select>
-        </div>
-        <div class="fld" id="customWrap" style="display:none">
-          <label for="cfgPrompt">自定义提示词</label>
-          <textarea id="cfgPrompt" placeholder="例如：按“问题-方法-结论”的结构整理，重点保留所有代码、公式、参数…"></textarea>
-        </div>
         <div class="fld chk-line">
           <label class="chk"><input id="cfgUseShots" type="checkbox" checked> 生成笔记时包含我的截图</label>
         </div>
@@ -1070,10 +1070,28 @@
         <div class="hint">Whisper：音频按 fMP4 分片重组（约 5 分钟/段）直接上传，保留句级时间戳。DeepSeek：音频在本机解码为 16k 单声道 WAV，每 60 秒一段上传（满足 ≤8MiB、≤120 秒限制），返回文本后按句长估算每句时间。结果会缓存，同一视频不重复扣费。</div>
       </details>
 
-      <div class="notes-bar">
-        <button class="btn primary" id="genBtn" type="button">生成笔记</button>
-        <span id="noteStatus" class="status"></span>
-        <button class="btn ghost hidden" id="editNote" type="button" title="手动修改当前笔记，保存为新版本">编辑</button>
+      <div id="genPanel" class="gen-panel">
+        <div class="fld">
+          <label for="cfgStyle">笔记风格</label>
+          <select id="cfgStyle">
+            <option value="outline">课程大纲</option>
+            <option value="timeline">时间轴速览</option>
+            <option value="brief">精简要点</option>
+            <option value="qa">问答卡片</option>
+            <option value="terms">术语与考点</option>
+            <option value="custom">自定义提示词</option>
+          </select>
+          <div class="hint" id="styleHint"></div>
+        </div>
+        <div class="fld" id="customWrap" style="display:none">
+          <label for="cfgPrompt">自定义提示词</label>
+          <textarea id="cfgPrompt" placeholder="例如：按“问题-方法-结论”的结构整理，重点保留所有代码、公式、参数…"></textarea>
+        </div>
+        <div class="notes-bar">
+          <button class="btn primary" id="genBtn" type="button">生成笔记</button>
+          <button class="btn ghost hidden" id="editNote" type="button" title="手动修改当前笔记，保存为新版本">编辑</button>
+        </div>
+        <div id="noteStatus" class="note-status status"></div>
       </div>
       <div id="noteHistRow" class="note-hist hidden">
         <label for="noteHistory">历史版本</label>
@@ -1168,6 +1186,7 @@
   const cfgKeyEl = qs('#cfgKey');
   const cfgModelEl = qs('#cfgModel');
   const cfgStyleEl = qs('#cfgStyle');
+  const styleHintEl = qs('#styleHint');
   const cfgPromptEl = qs('#cfgPrompt');
   const customWrapEl = qs('#customWrap');
   const cfgUseShotsEl = qs('#cfgUseShots');
@@ -3076,13 +3095,28 @@
     };
   }
 
+  function syncStyleHint() {
+    const v = cfgStyleEl ? cfgStyleEl.value : 'outline';
+    if (customWrapEl) customWrapEl.style.display = v === 'custom' ? '' : 'none';
+    if (styleHintEl) styleHintEl.textContent = STYLE_HINTS[v] || '';
+  }
+
+  function saveStylePromptCfg() {
+    if (cfgAutoSaveTimer) { clearTimeout(cfgAutoSaveTimer); cfgAutoSaveTimer = null; }
+    try {
+      const cfg = readCfgFromForm();
+      saveCfg(cfg);
+      state.cfg = cfg;
+    } catch (e) { /* ignore */ }
+  }
+
   function applyCfgToForm(cfg) {
     cfgBaseEl.value = cfg.baseUrl || '';
     cfgKeyEl.value = cfg.apiKey || '';
     cfgModelEl.value = cfg.model || '';
     cfgStyleEl.value = STYLE_INSTRUCTIONS.hasOwnProperty(cfg.style) ? cfg.style : 'outline';
     cfgPromptEl.value = cfg.customPrompt || '';
-    customWrapEl.style.display = cfgStyleEl.value === 'custom' ? '' : 'none';
+    syncStyleHint();
     cfgUseShotsEl.checked = cfg.useShots !== false;
     cfgNoUploadEl.checked = !!cfg.noUploadShots;
     cfgVModelEl.value = cfg.visionModel || '';
@@ -3692,7 +3726,14 @@
   });
 
   cfgStyleEl.addEventListener('change', function () {
-    customWrapEl.style.display = cfgStyleEl.value === 'custom' ? '' : 'none';
+    syncStyleHint();
+    // 风格属于「每次生成」的偏好：改完立即记到本机配置，不必再进 AI 设置点保存
+    saveStylePromptCfg();
+  });
+
+  cfgPromptEl.addEventListener('input', function () {
+    if (cfgAutoSaveTimer) clearTimeout(cfgAutoSaveTimer);
+    cfgAutoSaveTimer = setTimeout(function () { saveStylePromptCfg(); }, 350);
   });
 
   cfgVModelEl.addEventListener('input', function () {
