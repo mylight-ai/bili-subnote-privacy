@@ -51,7 +51,7 @@
 ## 提交前最后自检
 
 - [x] `PRIVACY.md` 联系邮箱与主页已填（https://github.com/mylight-ai / https://github.com/mylight-ai）
-- [ ] GitHub 公开仓库 `bili-subnote-privacy` 已创建、上传 `privacy-site/index.html` 并开启 Pages；无痕窗口确认 https://mylight-ai.github.io/bili-subnote-privacy/ 可访问
+- [x] GitHub 公开仓库 `bili-subnote-privacy` 已创建、上传 `privacy-site/index.html` 并开启 Pages；已确认 https://mylight-ai.github.io/bili-subnote-privacy/ 返回 200（2026-12-20 22:21）
 - [ ] zip 解压后加载到 Edge 能正常出现面板（版本号 1.6.0）
 - [ ] 商店文案没有"下载视频/破解/去广告"等表述；明确与 B 站官方无关
 - [ ] 已在真实 Edge 完成一轮验收（字幕、截图、转写、生成笔记、授权流程）
