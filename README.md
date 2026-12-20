@@ -143,5 +143,6 @@ store/                       商店/审核材料草稿（文案、权限说明�
 
 ## 联系与反馈
 
+- 邮箱：3370237188@qq.com
 - GitHub：<https://github.com/mylight-ai>
 - 问题反馈：在本仓库 Issues 留言

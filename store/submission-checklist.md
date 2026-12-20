@@ -36,7 +36,7 @@
    - 分类：生产力 / Productivity
    - 语言：中文（简体）
    - 隐私政策 URL：阶段 1 的公开地址
-   - 支持联系方式：GitHub 主页（如需商店邮箱可填其它不公开个人邮箱的地址）
+   - 支持邮箱：3370237188@qq.com
    - 截图：3–5 张；图标自动读取 manifest 的 128px 图标
    - 权限说明：按 `permissions-justification.md` 粘贴
 4. 提交审核，等待邮件（通常几个工作日；首次可能被要求解释 `declarativeNetRequestWithHostAccess` 或可选主机权限，用 `permissions-justification.md` 末尾英文模板回复）。
@@ -50,7 +50,7 @@
 
 ## 提交前最后自检
 
-- [x] `PRIVACY.md` 已清理个人邮箱，联系方式改为 GitHub 主页
+- [x] `PRIVACY.md` 联系邮箱与主页已填（3370237188@qq.com / https://github.com/mylight-ai）
 - [x] GitHub 公开仓库 `bili-subnote-privacy` 已创建、上传 `privacy-site/index.html` 并开启 Pages；已确认 https://mylight-ai.github.io/bili-subnote-privacy/ 返回 200（2026-12-20 22:21）
 - [ ] zip 解压后加载到 Edge 能正常出现面板（版本号 1.6.0）
 - [ ] 商店文案没有"下载视频/破解/去广告"等表述；明确与 B 站官方无关

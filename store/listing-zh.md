@@ -61,6 +61,7 @@ B站, 哔哩哔哩, Bilibili, 字幕, 字幕列表, 字幕导出, SRT, AI 笔记
 
 ## 支持与联系
 
+- 支持邮箱：`3370237188@qq.com`
 - 问题反馈 / 主页：`https://github.com/mylight-ai`
 - 隐私政策：`https://mylight-ai.github.io/bili-subnote-privacy/`
 
